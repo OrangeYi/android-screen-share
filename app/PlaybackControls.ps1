@@ -110,12 +110,6 @@ function Update-ShareGesture([psobject]$session) {
 function Update-ShareHotkeys {
     if (-not $script:hotkeys) { return }
     Update-HongguoShortcuts
-    $profile = 'Off'
-    if ($script:sessions.Count -gt 0) {
-        $profile = @('CtrlAlt', 'CtrlShift', 'Off')[$script:hotkeyCombo.SelectedIndex]
-    }
-    $failed = @($script:hotkeys.Configure($profile))
-    if ($failed.Count -gt 0) { Add-Log (Get-Text 'hotkeyConflict' @($failed -join ', ')) }
 }
 
 function Stop-HongguoShortcuts {
@@ -133,8 +127,8 @@ function Stop-HongguoShortcuts {
 
 function Update-HongguoShortcuts {
     $player = $null
-    $space = $script:spacePlaybackCheck.Checked
-    $arrows = $script:hotkeyCombo.SelectedIndex -ne 2
+    $space = $script:spacePlaybackCheck -and $script:spacePlaybackCheck.Checked
+    $arrows = $true
     if (($space -or $arrows) -and $script:sessions.ContainsKey('app')) {
         $session = $script:sessions.app
         if ($session.AppPackage -eq 'com.phoenix.read' -and $session.DisplayId -gt 0 -and -not $session.Process.HasExited) {
@@ -222,7 +216,7 @@ function Get-ShareWindowPlacement([string]$mode, [bool]$mini) {
     $result = [pscustomobject]@{ X=$area.Left+24; Y=$area.Top+24; Width=0; Height=0 }
     if ($mini) { $result.Width = if ($mode -eq 'desktop') { 640 } else { 360 } }
     $key = $mode + $(if ($mini) { '.mini' } else { '.normal' })
-    if ($script:rememberWindowCheck.Checked -and $script:windowLayouts.ContainsKey($key)) {
+    if ($script:rememberWindowCheck -and $script:rememberWindowCheck.Checked -and $script:windowLayouts.ContainsKey($key)) {
         $saved = $script:windowLayouts[$key]
         $result.Width = [Math]::Max(160, [Math]::Min([int]$saved.Width, $area.Width - 24))
         $result.Height = [Math]::Max(120, [Math]::Min([int]$saved.Height, $area.Height - 48))
@@ -233,7 +227,7 @@ function Get-ShareWindowPlacement([string]$mode, [bool]$mini) {
 }
 
 function Save-SessionWindow([psobject]$session) {
-    if (-not $script:rememberWindowCheck.Checked) { return }
+    if (-not $script:rememberWindowCheck -or -not $script:rememberWindowCheck.Checked) { return }
     $handle = [AndroidScreenShare.DesktopWindows]::Find($session.Process.Id)
     $snapshot = [AndroidScreenShare.DesktopWindows]::Snapshot($handle)
     if (-not $snapshot -or $snapshot.Minimized -or $snapshot.Maximized -or $snapshot.Fullscreen -or $snapshot.Width -lt 100 -or $snapshot.Height -lt 100) { return }
@@ -282,12 +276,35 @@ function Sync-ControlSessionOptions {
     } catch {} finally { $script:loadingSettings = $false }
 }
 
+function Remove-OldRunLogs([string]$directory, [int]$keepFiles = 10, [long]$maxBytes = 20MB) {
+    # Keep the newest files only, bounded by both count and total size. The
+    # newest file is always kept so a single large session remains inspectable.
+    $files = @(Get-ChildItem -LiteralPath $directory -Filter '*.log' -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending)
+    $total = [long]0
+    for ($i = 0; $i -lt $files.Count; $i++) {
+        $total += $files[$i].Length
+        if ($i -gt 0 -and ($i -ge $keepFiles -or $total -gt $maxBytes)) {
+            Remove-Item -LiteralPath $files[$i].FullName -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Write-RunLog([string]$message) {
     try {
-        if (-not $script:runLogPath) {
+        if (-not (Test-Path variable:script:runLogWrites)) { $script:runLogWrites = 0 }
+        if (-not (Test-Path variable:script:runLogPath)) { $script:runLogPath = $null }
+        $script:runLogWrites++
+        $rotate = $false
+        if ($script:runLogPath -and ($script:runLogWrites % 500) -eq 0) {
+            $info = New-Object IO.FileInfo($script:runLogPath)
+            $rotate = $info.Exists -and $info.Length -gt 10MB
+        }
+        if (-not $script:runLogPath -or $rotate) {
             $directory = Join-Path $script:root 'data\logs'
             [void](New-Item -ItemType Directory -Path $directory -Force)
             $script:runLogPath = Join-Path $directory ((Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.log')
+            Remove-OldRunLogs $directory
         }
         [IO.File]::AppendAllText($script:runLogPath, "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') $message`r`n", [Text.UTF8Encoding]::new($false))
     } catch {}
@@ -303,7 +320,14 @@ function Update-ShareProcessLog([psobject]$session) {
         if ($line -match '\b(\d+(?:\.\d+)?)\s+fps\b') {
             $session.ActualFps = $Matches[1]
             $session.LastFpsAt = Get-Date
-            Write-RunLog "[$($session.Mode)] $line"
+            # scrcpy prints FPS every second; keep only one sample per minute
+            # in the run log. The latest value is still used by diagnostics.
+            if ($session.PSObject.Properties['LastFpsLogAt']) {
+                if (($session.LastFpsAt - $session.LastFpsLogAt).TotalSeconds -ge 60) {
+                    $session.LastFpsLogAt = $session.LastFpsAt
+                    Write-RunLog "[$($session.Mode)] $line"
+                }
+            } else { Write-RunLog "[$($session.Mode)] $line" }
         } else {
             if ($line -match '(?:Texture|size):\s*(\d+)x(\d+)') {
                 $session.TextureWidth = [int]$Matches[1]; $session.TextureHeight = [int]$Matches[2]

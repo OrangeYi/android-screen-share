@@ -295,4 +295,248 @@ namespace AndroidScreenShare {
             if (thread.Join(500)) ready.Dispose();
         }
     }
+
+    // Minimal ISO/IEC 18004 Version 3-M Byte-mode QR encoder (up to 42 UTF-8 bytes)
+    // for Android 11+ wireless ADB pairing payloads: WIFI:T:ADB;S:...;P:...;;
+    public static class QrCode {
+        private const int Size = 29;
+        private const int DataCodewords = 44;
+        private const int EcCodewords = 26;
+
+        public static bool[,] Encode(string text) {
+            byte[] utf8 = Encoding.UTF8.GetBytes(text ?? "");
+            if (utf8.Length > 42) throw new ArgumentException("QR payload exceeds Version 3-M capacity (42 bytes).");
+
+            byte[] data = BuildDataCodewords(utf8);
+            byte[] ec = ComputeReedSolomon(data, EcCodewords);
+            byte[] all = new byte[DataCodewords + EcCodewords];
+            Buffer.BlockCopy(data, 0, all, 0, DataCodewords);
+            Buffer.BlockCopy(ec, 0, all, DataCodewords, EcCodewords);
+
+            bool[,] isFunc = new bool[Size, Size];
+            bool[,] baseGrid = new bool[Size, Size];
+            DrawFunctionPatterns(baseGrid, isFunc);
+            PlaceDataBits(baseGrid, isFunc, all);
+
+            int bestMask = 0;
+            int bestPenalty = int.MaxValue;
+            bool[,] bestGrid = null;
+            for (int mask = 0; mask < 8; mask++) {
+                bool[,] candidate = (bool[,])baseGrid.Clone();
+                ApplyMask(candidate, isFunc, mask);
+                DrawFormatBits(candidate, mask);
+                int penalty = ComputePenalty(candidate);
+                if (penalty < bestPenalty) {
+                    bestPenalty = penalty;
+                    bestMask = mask;
+                    bestGrid = candidate;
+                }
+            }
+            return bestGrid;
+        }
+
+        public static System.Drawing.Bitmap RenderBitmap(string text, int scale, int quietModules) {
+            bool[,] modules = Encode(text);
+            int total = (Size + quietModules * 2) * scale;
+            var bitmap = new System.Drawing.Bitmap(total, total, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+            using (var g = System.Drawing.Graphics.FromImage(bitmap)) {
+                g.Clear(System.Drawing.Color.White);
+                for (int r = 0; r < Size; r++) {
+                    for (int c = 0; c < Size; c++) {
+                        if (modules[r, c]) {
+                            g.FillRectangle(System.Drawing.Brushes.Black,
+                                (c + quietModules) * scale, (r + quietModules) * scale, scale, scale);
+                        }
+                    }
+                }
+            }
+            return bitmap;
+        }
+
+        private static byte[] BuildDataCodewords(byte[] utf8) {
+            var bits = new List<bool>(DataCodewords * 8);
+            AppendBits(bits, 0x4, 4); // Byte mode
+            AppendBits(bits, utf8.Length, 8);
+            foreach (byte b in utf8) AppendBits(bits, b, 8);
+            int remaining = DataCodewords * 8 - bits.Count;
+            AppendBits(bits, 0, Math.Min(4, remaining));
+            while (bits.Count % 8 != 0) bits.Add(false);
+            byte[] result = new byte[DataCodewords];
+            int idx = 0;
+            for (int i = 0; i < bits.Count; i += 8) {
+                int v = 0;
+                for (int b = 0; b < 8; b++) v = (v << 1) | (bits[i + b] ? 1 : 0);
+                result[idx++] = (byte)v;
+            }
+            byte[] pad = { 0xEC, 0x11 };
+            int p = 0;
+            while (idx < DataCodewords) result[idx++] = pad[p++ & 1];
+            return result;
+        }
+
+        private static void AppendBits(List<bool> bits, int value, int count) {
+            for (int i = count - 1; i >= 0; i--) bits.Add(((value >> i) & 1) != 0);
+        }
+
+        private static byte GfMul(int a, int b) {
+            int res = 0;
+            for (int i = 0; i < 8; i++) {
+                if ((b & 1) != 0) res ^= a;
+                bool hi = (a & 0x80) != 0;
+                a = (a << 1) & 0xFF;
+                if (hi) a ^= 0x1D;
+                b >>= 1;
+            }
+            return (byte)res;
+        }
+
+        private static byte[] ComputeReedSolomon(byte[] data, int ecCount) {
+            byte[] gen = new byte[ecCount];
+            gen[ecCount - 1] = 1;
+            int root = 1;
+            for (int i = 0; i < ecCount; i++) {
+                for (int j = 0; j < ecCount; j++) {
+                    gen[j] = GfMul(gen[j], root);
+                    if (j + 1 < ecCount) gen[j] ^= gen[j + 1];
+                }
+                root = GfMul(root, 2);
+            }
+            byte[] rem = new byte[ecCount];
+            foreach (byte b in data) {
+                byte factor = (byte)(b ^ rem[0]);
+                Buffer.BlockCopy(rem, 1, rem, 0, ecCount - 1);
+                rem[ecCount - 1] = 0;
+                for (int j = 0; j < ecCount; j++) rem[j] ^= GfMul(gen[j], factor);
+            }
+            return rem;
+        }
+
+        private static void SetFunc(bool[,] grid, bool[,] isFunc, int r, int c, bool dark) {
+            grid[r, c] = dark;
+            isFunc[r, c] = true;
+        }
+
+        private static void DrawFinder(bool[,] grid, bool[,] isFunc, int top, int left) {
+            for (int dr = -1; dr <= 7; dr++) {
+                for (int dc = -1; dc <= 7; dc++) {
+                    int r = top + dr, c = left + dc;
+                    if (r < 0 || r >= Size || c < 0 || c >= Size) continue;
+                    int dist = Math.Max(Math.Abs(dr - 3), Math.Abs(dc - 3));
+                    SetFunc(grid, isFunc, r, c, dist != 2 && dist != 4);
+                }
+            }
+        }
+
+        private static void DrawFunctionPatterns(bool[,] grid, bool[,] isFunc) {
+            DrawFinder(grid, isFunc, 0, 0);
+            DrawFinder(grid, isFunc, 0, Size - 7);
+            DrawFinder(grid, isFunc, Size - 7, 0);
+            for (int i = 8; i < Size - 8; i++) {
+                SetFunc(grid, isFunc, 6, i, (i & 1) == 0);
+                SetFunc(grid, isFunc, i, 6, (i & 1) == 0);
+            }
+            // Version 3 alignment pattern centered at (22, 22)
+            for (int dr = -2; dr <= 2; dr++) {
+                for (int dc = -2; dc <= 2; dc++) {
+                    int dist = Math.Max(Math.Abs(dr), Math.Abs(dc));
+                    SetFunc(grid, isFunc, 22 + dr, 22 + dc, dist != 1);
+                }
+            }
+            // Reserve format info + dark module
+            for (int i = 0; i <= 8; i++) {
+                if (!isFunc[8, i]) SetFunc(grid, isFunc, 8, i, false);
+                if (!isFunc[i, 8]) SetFunc(grid, isFunc, i, 8, false);
+            }
+            for (int i = Size - 8; i < Size; i++) SetFunc(grid, isFunc, 8, i, false);
+            for (int i = Size - 7; i < Size; i++) SetFunc(grid, isFunc, i, 8, false);
+            SetFunc(grid, isFunc, Size - 8, 8, true); // Dark module at (21, 8)
+        }
+
+        private static void PlaceDataBits(bool[,] grid, bool[,] isFunc, byte[] codewords) {
+            int bitIndex = 0;
+            int totalBits = codewords.Length * 8;
+            bool upward = true;
+            for (int right = Size - 1; right >= 1; right -= 2) {
+                if (right == 6) right = 5;
+                for (int step = 0; step < Size; step++) {
+                    int r = upward ? (Size - 1 - step) : step;
+                    for (int dx = 0; dx < 2; dx++) {
+                        int c = right - dx;
+                        if (isFunc[r, c]) continue;
+                        bool dark = false;
+                        if (bitIndex < totalBits) {
+                            dark = ((codewords[bitIndex >> 3] >> (7 - (bitIndex & 7))) & 1) != 0;
+                            bitIndex++;
+                        }
+                        grid[r, c] = dark;
+                    }
+                }
+                upward = !upward;
+            }
+        }
+
+        private static void ApplyMask(bool[,] grid, bool[,] isFunc, int mask) {
+            for (int r = 0; r < Size; r++) {
+                for (int c = 0; c < Size; c++) {
+                    if (isFunc[r, c]) continue;
+                    bool invert = false;
+                    switch (mask) {
+                        case 0: invert = (r + c) % 2 == 0; break;
+                        case 1: invert = r % 2 == 0; break;
+                        case 2: invert = c % 3 == 0; break;
+                        case 3: invert = (r + c) % 3 == 0; break;
+                        case 4: invert = ((r / 2) + (c / 3)) % 2 == 0; break;
+                        case 5: invert = ((r * c) % 2 + (r * c) % 3) == 0; break;
+                        case 6: invert = ((r * c) % 2 + (r * c) % 3) % 2 == 0; break;
+                        case 7: invert = ((r + c) % 2 + (r * c) % 3) % 2 == 0; break;
+                    }
+                    if (invert) grid[r, c] = !grid[r, c];
+                }
+            }
+        }
+
+        private static void DrawFormatBits(bool[,] grid, int mask) {
+            // ECC Level M = 00
+            int data = (0 << 3) | mask;
+            int rem = data;
+            for (int i = 0; i < 10; i++) rem = (rem << 1) ^ (((rem >> 9) & 1) * 0x537);
+            int bits = ((data << 10) | rem) ^ 0x5412;
+
+            // Bit 14 (MSB) to 0 (LSB) per ISO/IEC 18004 Fig. 25
+            int[] tlRow = { 8, 8, 8, 8, 8, 8, 8, 8, 7, 5, 4, 3, 2, 1, 0 };
+            int[] tlCol = { 0, 1, 2, 3, 4, 5, 7, 8, 8, 8, 8, 8, 8, 8, 8 };
+            for (int i = 0; i < 15; i++) {
+                bool dark = ((bits >> (14 - i)) & 1) != 0;
+                grid[tlRow[i], tlCol[i]] = dark;
+                if (i < 7) grid[Size - 1 - i, 8] = dark;
+                else grid[8, Size - 15 + i] = dark;
+            }
+        }
+
+        private static int ComputePenalty(bool[,] grid) {
+            int score = 0;
+            for (int r = 0; r < Size; r++) {
+                int runR = 1, runC = 1;
+                for (int i = 1; i < Size; i++) {
+                    if (grid[r, i] == grid[r, i - 1]) { runR++; if (runR == 5) score += 3; else if (runR > 5) score++; }
+                    else runR = 1;
+                    if (grid[i, r] == grid[i - 1, r]) { runC++; if (runC == 5) score += 3; else if (runC > 5) score++; }
+                    else runC = 1;
+                }
+            }
+            int darkCount = 0;
+            for (int r = 0; r < Size; r++) {
+                for (int c = 0; c < Size; c++) {
+                    if (grid[r, c]) darkCount++;
+                    if (r + 1 < Size && c + 1 < Size) {
+                        bool v = grid[r, c];
+                        if (v == grid[r, c + 1] && v == grid[r + 1, c] && v == grid[r + 1, c + 1]) score += 3;
+                    }
+                }
+            }
+            int k = Math.Abs(darkCount * 20 - Size * Size * 10) / (Size * Size);
+            score += k * 10;
+            return score;
+        }
+    }
 }

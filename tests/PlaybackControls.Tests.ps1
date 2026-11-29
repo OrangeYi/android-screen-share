@@ -96,11 +96,43 @@ try {
     $script:capturedLogs=New-Object Collections.ArrayList
     function Add-Log([string]$message) { [void]$script:capturedLogs.Add($message) }
     function Write-RunLog([string]$message) { [void]$script:capturedLogs.Add($message) }
-    $outputSession=[pscustomobject]@{Capture=$capture;Mode='mirror';ActualFps=$null;LastFpsAt=[DateTime]::MinValue;TextureWidth=0;TextureHeight=0}
+    $outputSession=[pscustomobject]@{Capture=$capture;Mode='mirror';ActualFps=$null;LastFpsAt=[DateTime]::MinValue;LastFpsLogAt=[DateTime]::MinValue;TextureWidth=0;TextureHeight=0}
     Update-ShareProcessLog $outputSession
     Assert ($outputSession.ActualFps -eq '42') 'Actual FPS was not parsed'
     Assert ($outputSession.TextureWidth -eq 1080 -and $outputSession.TextureHeight -eq 2400) 'Texture orientation was not captured'
     Assert (($script:capturedLogs -join '|') -match 'test decoder message') 'stderr diagnostics were lost'
     Assert ([AndroidScreenShare.CapturedProcess]::Quote('C:\with spaces\') -eq '"C:\with spaces\\"') 'Trailing-backslash argument escaping failed'
 } finally { $capture.Dispose() }
-Write-Output 'PASS: presets, display-specific swipes, app enumeration and placement, rotation, legacy Android, session routing, layout recovery, real FPS and stderr capture'
+
+# FPS lines within 60 seconds update ActualFps but only write one log entry.
+$fpsProgram="[Console]::WriteLine('INFO: 58 fps'); [Console]::WriteLine('INFO: 59 fps'); [Console]::WriteLine('INFO: 60 fps')"
+$fpsEncoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($fpsProgram))
+$fpsCapture=[AndroidScreenShare.CapturedProcess]::new($exe, [string[]]@('-NoProfile','-EncodedCommand',$fpsEncoded), $PSScriptRoot)
+try {
+    Assert ($fpsCapture.Process.WaitForExit(5000)) 'FPS throttle capture hung'
+    $fpsCapture.Process.WaitForExit()
+    $script:fpsWriteCount = 0
+    function Write-RunLog([string]$message) { $script:fpsWriteCount++ }
+    $fpsSession=[pscustomobject]@{Capture=$fpsCapture;Mode='mirror';ActualFps=$null;LastFpsAt=[DateTime]::MinValue;LastFpsLogAt=[DateTime]::MinValue;TextureWidth=0;TextureHeight=0}
+    Update-ShareProcessLog $fpsSession
+    Assert ($fpsSession.ActualFps -eq '60') 'Latest FPS value was not retained'
+    Assert ($script:fpsWriteCount -eq 1) "Expected 1 throttled FPS log write, got $($script:fpsWriteCount)"
+} finally { $fpsCapture.Dispose() }
+
+# Run log retention bounds both file count and total size while keeping the newest file.
+$tempLogDir = Join-Path ([IO.Path]::GetTempPath()) ('ass-log-test-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tempLogDir -Force | Out-Null
+try {
+    $baseTime = (Get-Date).AddMinutes(-20)
+    for ($i = 1; $i -le 6; $i++) {
+        $f = Join-Path $tempLogDir ("log-$i.log")
+        [IO.File]::WriteAllText($f, ('x' * 100))
+        (Get-Item -LiteralPath $f).LastWriteTime = $baseTime.AddMinutes($i)
+    }
+    Remove-OldRunLogs $tempLogDir 3 250
+    $remaining = @(Get-ChildItem -LiteralPath $tempLogDir -Filter '*.log' | Sort-Object Name)
+    Assert ($remaining.Count -eq 2 -and $remaining[0].Name -eq 'log-5.log' -and $remaining[1].Name -eq 'log-6.log') 'Log retention did not prune by size/count'
+} finally {
+    Remove-Item -LiteralPath $tempLogDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+Write-Output 'PASS: presets, display-specific swipes, app enumeration and placement, rotation, legacy Android, session routing, layout recovery, real FPS, throttling, log retention and stderr capture'

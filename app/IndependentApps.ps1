@@ -11,9 +11,11 @@ function Test-AndroidAppPackage([string]$package) {
 }
 
 function Get-IndependentAppDisplay([string]$quality, [bool]$landscape) {
-    $short = if ($quality -eq '1440p') { 1440 } else { 1080 }
-    $long = if ($quality -eq '1440p') { 2560 } else { 1920 }
-    $dpi = if ($quality -eq '1440p') { 420 } else { 320 }
+    switch ($quality) {
+        '720p' { $short = 720; $long = 1280; $dpi = 240 }
+        '1440p' { $short = 1440; $long = 2560; $dpi = 420 }
+        default { $short = 1080; $long = 1920; $dpi = 320 }
+    }
     $width = if ($landscape) { $long } else { $short }
     $height = if ($landscape) { $short } else { $long }
     return [pscustomobject]@{ Width=$width; Height=$height; Spec="${width}x${height}/$dpi" }

@@ -128,11 +128,13 @@ function Find-WirelessDevices([string]$SavedSerial, [string]$SavedIdentity, [str
     if (-not $ForceSearch -and (Test-DiscoveryTarget $devices $SavedSerial $SavedIdentity)) { return $devices }
 
     Add-Log (Get-Text 'reconnectingSaved')
-    $cached = @($SavedSerial, $SavedAddress) | Where-Object { Test-WirelessEndpoint $_ }
-    foreach ($endpoint in @(Find-OpenWirelessEndpoints $cached)) {
-        if (@($devices | ForEach-Object Serial) -notcontains $endpoint) {
-            $result = Invoke-DiscoveryAdb @('connect', $endpoint)
-            Add-Log $result
+    $cached = @($SavedSerial, $SavedAddress | Where-Object { Test-WirelessEndpoint $_ })
+    if ($cached.Count -gt 0) {
+        foreach ($endpoint in @(Find-OpenWirelessEndpoints $cached)) {
+            if ($endpoint -and @($devices | ForEach-Object Serial) -notcontains $endpoint) {
+                $result = Invoke-DiscoveryAdb @('connect', $endpoint)
+                Add-Log $result
+            }
         }
     }
     $devices = @(Get-DiscoveryDevices)
@@ -153,19 +155,19 @@ function Find-WirelessDevices([string]$SavedSerial, [string]$SavedIdentity, [str
         }
     }
     $devices = @(Get-DiscoveryDevices)
-    if (-not $ForceSearch -and (Test-DiscoveryTarget $devices $SavedSerial $SavedIdentity)) { return $devices }
+    # The LAN port scan is intentionally NOT part of automatic discovery: it can
+    # find unrelated devices (TV boxes, other phones). Callers run
+    # Find-LanWirelessCandidates only on an explicit user request and must ask
+    # before connecting to any result.
+    return $devices
+}
 
+function Find-LanWirelessCandidates($Devices, [string[]]$Exclude = @()) {
     Add-Log (Get-Text 'searchingLan')
+    $known = @($Devices | ForEach-Object Serial)
     $candidates = @(Get-LocalWirelessCandidates | Select-Object -Unique | Select-Object -First 1024)
     # Bound work even on networks containing many unrelated open services.
-    foreach ($endpoint in @(Find-OpenWirelessEndpoints $candidates 1200 | Select-Object -First 16)) {
-        if (@($devices | ForEach-Object Serial) -notcontains $endpoint) {
-            Add-Log (Invoke-DiscoveryAdb @('connect', $endpoint) 1800)
-        }
-    }
-    $devices = @(Get-DiscoveryDevices)
-    if (-not (Test-DiscoveryTarget $devices $SavedSerial $SavedIdentity)) {
-        Add-Log (Get-Text 'wirelessNotFound')
-    }
-    return $devices
+    @(Find-OpenWirelessEndpoints $candidates 1200 | Where-Object {
+        $known -notcontains $_ -and $Exclude -notcontains $_
+    } | Select-Object -First 16)
 }

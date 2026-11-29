@@ -10,8 +10,13 @@ function New-SessionDiagnostics {
         Stopwatch = $null
         PingSamples = (New-Object System.Collections.ArrayList)
         LastCounters = $null
+        LastLoggedAt = [DateTime]::MinValue
     }
 }
+
+# Samples are taken every 5 seconds, but a healthy link is only reported once
+# per minute. Failures and newly lost probes are reported immediately.
+$script:diagnosticLogIntervalSeconds = 60
 
 function Get-NetworkCounters([string]$text) {
     $candidates = @(foreach ($line in ($text -split '\r?\n')) {
@@ -111,6 +116,7 @@ function Complete-SessionDiagnostics([psobject]$session) {
     }
 
     try {
+        $anomaly = $false
         $parts = @(
             (Get-Text 'diagnosticPrefix' @($session.Mode, (Get-SessionTransport $session.Serial))),
             (Get-Text 'diagnosticEncoding' @($session.Fps, $session.Bitrate))
@@ -128,6 +134,8 @@ function Complete-SessionDiagnostics([psobject]$session) {
                 $success = $reply.Status -eq [Net.NetworkInformation.IPStatus]::Success
                 if ($success) { $pingLatency = "$($reply.RoundtripTime) ms" }
             } catch {}
+            $previousSuccess = $diagnostics.PingSamples.Count -eq 0 -or [bool]$diagnostics.PingSamples[$diagnostics.PingSamples.Count - 1]
+            if (-not $success -and $previousSuccess) { $anomaly = $true }
             [void]$diagnostics.PingSamples.Add($success)
             while ($diagnostics.PingSamples.Count -gt 12) { $diagnostics.PingSamples.RemoveAt(0) }
             $lost = @($diagnostics.PingSamples | Where-Object { -not $_ }).Count
@@ -143,6 +151,7 @@ function Complete-SessionDiagnostics([psobject]$session) {
             $adbError = $diagnostics.AdbError.GetAwaiter().GetResult().Trim()
             if (-not $adbError) { $adbError = "exit $($diagnostics.AdbProcess.ExitCode)" }
             $parts += Get-Text 'diagnosticAdbFailed' @($adbError)
+            $anomaly = $true
         } else {
             $parts += Get-Text 'diagnosticAdbRtt' @((Get-AdbDiagnosticMilliseconds $diagnostics.AdbProcess))
             $counters = Get-NetworkCounters $output
@@ -168,7 +177,11 @@ function Complete-SessionDiagnostics([psobject]$session) {
             }
             $parts += $traffic
         }
-        Add-Log ($parts -join ' | ')
+        $now = Get-Date
+        if ($anomaly -or ($now - $diagnostics.LastLoggedAt).TotalSeconds -ge $script:diagnosticLogIntervalSeconds) {
+            $diagnostics.LastLoggedAt = $now
+            Add-Log ($parts -join ' | ')
+        }
     } catch {
         Add-Log (Get-Text 'diagnosticAdbFailed' @($_.Exception.Message))
     } finally {
