@@ -53,4 +53,37 @@ $started = $session.Diagnostics.LastStarted
 Start-SessionDiagnostics $session
 Assert ($session.Diagnostics.LastStarted -eq $started) 'Start failure bypassed the cooldown'
 
-Write-Output 'PASS: large counters, interface selection, accurate elapsed time, async Ping cleanup, failure cooldown'
+# Healthy probes are throttled to once per interval; failures log immediately.
+$script:diagLogs = New-Object Collections.ArrayList
+function Add-Log([string]$Message) { [void]$script:diagLogs.Add($Message) }
+function New-MockDiagProcess([int]$ExitCode) {
+    $pi = New-Object Diagnostics.ProcessStartInfo
+    $pi.FileName = Join-Path $env:WINDIR 'System32\cmd.exe'
+    $pi.Arguments = "/d /c exit $ExitCode"
+    $pi.UseShellExecute = $false; $pi.CreateNoWindow = $true
+    $pi.RedirectStandardOutput = $true; $pi.RedirectStandardError = $true
+    $p = New-Object Diagnostics.Process; $p.StartInfo = $pi
+    [void]$p.Start()
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
+    [void]$p.WaitForExit(2000)
+    [pscustomobject]@{ Process = $p; Out = $outTask; Err = $errTask }
+}
+$diagSession = [pscustomobject]@{ Mode='mirror'; Serial='USB_DEV'; Fps='60'; Bitrate='16M'; Diagnostics=(New-SessionDiagnostics) }
+$m1 = New-MockDiagProcess 0
+$diagSession.Diagnostics.AdbProcess = $m1.Process; $diagSession.Diagnostics.AdbOutput = $m1.Out; $diagSession.Diagnostics.AdbError = $m1.Err
+$diagSession.Diagnostics.Stopwatch = [Diagnostics.Stopwatch]::StartNew()
+Complete-SessionDiagnostics $diagSession
+Assert ($script:diagLogs.Count -eq 1) 'First healthy diagnostic sample was not logged'
+$m2 = New-MockDiagProcess 0
+$diagSession.Diagnostics.AdbProcess = $m2.Process; $diagSession.Diagnostics.AdbOutput = $m2.Out; $diagSession.Diagnostics.AdbError = $m2.Err
+$diagSession.Diagnostics.Stopwatch = [Diagnostics.Stopwatch]::StartNew()
+Complete-SessionDiagnostics $diagSession
+Assert ($script:diagLogs.Count -eq 1) 'Second healthy diagnostic sample within 60s was not throttled'
+$m3 = New-MockDiagProcess 1
+$diagSession.Diagnostics.AdbProcess = $m3.Process; $diagSession.Diagnostics.AdbOutput = $m3.Out; $diagSession.Diagnostics.AdbError = $m3.Err
+$diagSession.Diagnostics.Stopwatch = [Diagnostics.Stopwatch]::StartNew()
+Complete-SessionDiagnostics $diagSession
+Assert ($script:diagLogs.Count -eq 2) 'Diagnostic failure did not bypass throttling'
+
+Write-Output 'PASS: large counters, interface selection, accurate elapsed time, async Ping cleanup, failure cooldown, log throttling'

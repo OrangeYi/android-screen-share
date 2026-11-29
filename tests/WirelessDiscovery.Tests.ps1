@@ -64,14 +64,20 @@ $result = @(Find-WirelessDevices 'old-address' 'TEST_DEVICE' '')
 Assert ($script:testConnects.Count -eq 1 -and $script:testConnects[0] -eq '192.168.50.8:41000') 'Pairing port was treated as a connection port'
 Assert ($result.Count -eq 1) 'mDNS discovery failed'
 
-# A failed mDNS lookup falls through to bounded LAN discovery.
+# Automatic discovery must NOT run a LAN port scan when mDNS finds nothing.
 $script:testConnected = $false
-function Get-LocalWirelessCandidates { '192.168.50.8:5555' }
+function Get-LocalWirelessCandidates { throw 'LAN scan ran automatically without user request' }
 function Find-OpenWirelessEndpoints { param($Endpoints, $TimeoutMs) $Endpoints }
 function Invoke-DiscoveryAdb { param($Arguments, $TimeoutMs)
     if ($Arguments[0] -eq 'mdns') { return 'List of discovered mdns services' }
-    if ($Arguments[0] -eq 'connect') { $script:testConnected = $true; return 'connected' }
+    throw 'Unexpected ADB connect during automatic discovery'
 }
 $result = @(Find-WirelessDevices '' '' '')
-Assert ($result.Count -eq 1) 'LAN fallback failed'
-Write-Output 'PASS: endpoint validation, device identity, fast path, cached reconnect, mDNS filtering, LAN fallback'
+Assert ($result.Count -eq 0) 'Automatic discovery should not have connected to LAN hosts'
+
+# Manual LAN scan returns candidates without auto-connecting, and filters known/declined hosts.
+function Get-LocalWirelessCandidates { @('192.168.50.8:5555', '192.168.50.9:5555', '192.168.50.10:5555') }
+$knownDevices = @((Get-TestDevice '192.168.50.8:5555'))
+$lan = @(Find-LanWirelessCandidates $knownDevices @('192.168.50.9:5555'))
+Assert ($lan.Count -eq 1 -and $lan[0] -eq '192.168.50.10:5555') 'Manual LAN scan did not filter known/declined endpoints'
+Write-Output 'PASS: endpoint validation, device identity, fast path, cached reconnect, mDNS filtering, manual LAN candidates'

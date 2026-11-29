@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$AutoStartMode = ''
 )
 
@@ -38,18 +38,22 @@ $script:companionApk = Join-Path $script:root 'assets\companion.apk'
 $script:companionPackage = 'dev.androidscreenshare.companion'
 $script:companionVersionCode = 2
 $script:sessions = @{}
+$script:reconnects = @{}
 $script:logBox = $null
 $script:deviceCombo = $null
 $script:modeCombo = $null
 $script:resolutionCombo = $null
+$script:videoCodecCombo = $null
 $script:fpsCombo = $null
 $script:bitrateCombo = $null
 $script:audioCheck = $null
+$script:audioCodecCombo = $null
+$script:uhidKeyboardCheck = $null
 $script:screenOffCheck = $null
+$script:rememberWindowCheck = $null
 $script:addressBox = $null
 $script:pairCodeBox = $null
 $script:loadingSettings = $true
-$script:applyingPreset = $false
 $script:windowLayouts = @{}
 $script:runLogPath = $null
 $script:hotkeys = $null
@@ -83,40 +87,19 @@ function Add-Log([string]$message) {
     $script:logBox.ScrollToCaret()
 }
 
+. (Join-Path $PSScriptRoot 'AdbCommon.ps1')
 . (Join-Path $PSScriptRoot 'SessionDiagnostics.ps1')
 . (Join-Path $PSScriptRoot 'IndependentApps.ps1')
 . (Join-Path $PSScriptRoot 'PlaybackControls.ps1')
 . (Join-Path $PSScriptRoot 'ShareSessions.ps1')
+. (Join-Path $PSScriptRoot 'BackgroundJobs.ps1')
+. (Join-Path $PSScriptRoot 'WirelessQrPair.ps1')
 
-function Invoke-Adb(
-    [string]$serial,
-    [string[]]$adbArguments,
-    [switch]$allowFailure
-) {
-    $arguments = @()
-    if ($serial) {
-        $arguments += @('-s', $serial)
-    }
-    $arguments += $adbArguments
-
-    # Windows PowerShell converts native stderr into ErrorRecord objects. With
-    # ErrorActionPreference=Stop, harmless ADB startup messages such as
-    # "daemon not running" would otherwise abort pairing before ADB is ready.
-    $previousErrorActionPreference = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = 'Continue'
-        $output = @(& $script:adbPath @arguments 2>&1 | ForEach-Object {
-            [string]$_
-        })
-        $exitCode = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $previousErrorActionPreference
-    }
-    if (-not $allowFailure -and $exitCode -ne 0) {
-        throw (($output -join "`r`n").Trim())
-    }
-    return $output
-}
+$script:pendingRefresh = $null
+$script:declinedLanEndpoints = @{}
+$script:busyControls = @()
+$script:inTimerTick = $false
+$script:autoStart = $null
 
 function Get-SelectedSerial {
     $selected = $script:deviceCombo.SelectedItem
@@ -126,145 +109,206 @@ function Get-SelectedSerial {
     return [string]$selected.Serial
 }
 
-function Refresh-Devices([switch]$ListOnly, [switch]$ForceSearch) {
-    if ($script:refreshingDevices) { return }
-    $script:refreshingDevices = $true
-    try {
-        Invoke-Adb '' @('start-server') -allowFailure | Out-Null
-        $previous = $script:lastDeviceSerial
-        if ($script:deviceCombo.SelectedItem) {
-            $previous = [string]$script:deviceCombo.SelectedItem.Serial
-            $script:lastDeviceIdentity = [string]$script:deviceCombo.SelectedItem.Identity
-        }
-
-        $devices = if ($ListOnly) { @(Get-DiscoveryDevices) } else {
-            @(Find-WirelessDevices $previous $script:lastDeviceIdentity $script:addressBox.Text.Trim() -ForceSearch:$ForceSearch)
-        }
-        $items = @()
-        # A phone can have USB, mDNS and IP connections at the same time.
-        foreach ($group in @($devices | Group-Object Identity)) {
-            $device = Select-PreferredAdbDevice $group.Group $previous
-            $serial = $device.Serial
-            $details = $device.Details
-            $model = Get-Text 'androidDevice'
-            if ($details -match '\bmodel:(\S+)') {
-                $model = $Matches[1].Replace('_', ' ')
-            }
-            $transport = if ($device.IsUsb) { Get-Text 'usb' } else { Get-Text 'wifi' }
-            $items += [pscustomobject]@{
-                Serial = $serial
-                Identity = $device.Identity
-                Label = "$model  [$transport]  $serial"
-            }
-        }
-
-        $script:deviceCombo.Items.Clear()
-        foreach ($item in $items) {
-            [void]$script:deviceCombo.Items.Add($item)
-        }
-        if ($items.Count -gt 0) {
-            $index = -1
-            if ($previous) {
-                for ($i = 0; $i -lt $items.Count; $i++) {
-                    if ($items[$i].Serial -eq $previous -or
-                        ($script:lastDeviceIdentity -and $items[$i].Identity -eq $script:lastDeviceIdentity)) { $index = $i; break }
-                }
-            }
-            if ($index -lt 0 -and -not $previous) { $index = 0 }
-            $script:deviceCombo.SelectedIndex = $index
-            if ($index -ge 0) {
-                $script:lastDeviceSerial = [string]$items[$index].Serial
-                $script:lastDeviceIdentity = [string]$items[$index].Identity
-            }
-        }
-        Add-Log (Get-Text 'foundDevices' @($items.Count))
-    } catch {
-        Add-Log (Get-Text 'refreshFailed' @($_.Exception.Message))
-    } finally {
-        $script:refreshingDevices = $false
+function Update-BusyControls {
+    $busy = Test-BackgroundJobBusy
+    foreach ($control in $script:busyControls) { if ($control) { $control.Enabled = -not $busy } }
+    if ($script:refreshButton) {
+        $script:refreshButton.Text = if ($busy) { Get-Text 'working' } else { Get-Text 'refresh' }
     }
 }
 
-
-function Get-CursorPlacement {
-    $screen = [System.Windows.Forms.Screen]::FromPoint(
-        [System.Windows.Forms.Cursor]::Position)
-    return [pscustomobject]@{
-        X = $screen.WorkingArea.Left + 24
-        Y = $screen.WorkingArea.Top + 24
+# Background job: optional pre-action (connect / pair / USB->Wi-Fi), then device
+# discovery. Never connects to LAN scan results; it only reports them.
+$script:deviceJobBody = {
+    param($A)
+    Invoke-Adb '' @('start-server') -allowFailure | Out-Null
+    $result = [pscustomobject]@{
+        Action = $A.Action; Listed = $false; Paired = $false; Address = ''
+        Devices = @(); LanCandidates = @()
     }
+    switch ($A.Action) {
+        'connect' {
+            foreach ($endpoint in @($A.Endpoints)) { Add-Log (Invoke-DiscoveryAdb @('connect', $endpoint)) }
+            Start-Sleep -Milliseconds 500
+        }
+        'pair' {
+            $output = (Invoke-Adb '' @('pair', $A.PairAddress, $A.PairCode) -allowFailure) -join ' '
+            Add-Log $output
+            $result.Paired = $output -match 'Successfully paired'
+            if (-not $result.Paired) { return $result }
+        }
+        'usbwifi' {
+            $wifiIp = Get-DeviceWifiIpv4Address $A.UsbSerial
+            $address = "${wifiIp}:5555"
+            Add-Log (Get-Text 'wifiAddressDetected' @($wifiIp))
+            Invoke-Adb $A.UsbSerial @('tcpip', '5555') | Out-Null
+            Start-Sleep -Milliseconds 1500
+            Add-Log ((Invoke-Adb '' @('connect', $address)) -join ' ')
+            $result.Address = $address
+        }
+    }
+    if ($A.ListOnly) {
+        $result.Devices = @(Get-DiscoveryDevices)
+    } else {
+        $result.Devices = @(Find-WirelessDevices $A.Previous $A.Identity $A.SavedAddress -ForceSearch:$A.ForceSearch)
+        if (-not (Test-DiscoveryTarget $result.Devices $A.Previous $A.Identity)) {
+            if ($A.ScanLan) {
+                $result.LanCandidates = @(Find-LanWirelessCandidates $result.Devices ([string[]]$A.Declined))
+                if ($result.LanCandidates.Count -eq 0) { Add-Log (Get-Text 'wirelessNotFound') }
+            } else {
+                Add-Log (Get-Text 'wirelessNotFound')
+                Add-Log (Get-Text 'lanScanHint')
+            }
+        }
+    }
+    $result.Listed = $true
+    $result
 }
 
+# Starts device discovery in the background. -ScanLan (explicit user search
+# only) also looks for open port-5555 hosts, which the user must confirm.
+function Refresh-Devices(
+    [switch]$ListOnly,
+    [switch]$ForceSearch,
+    [switch]$ScanLan,
+    [string]$Action = '',
+    [hashtable]$Extra = @{},
+    [scriptblock]$Then = $null,
+    [string]$ErrorKey = 'refreshFailed'
+) {
+    if (Test-BackgroundJobBusy) {
+        if (-not $Action) {
+            $script:pendingRefresh = @{ ListOnly = [bool]$ListOnly; ForceSearch = [bool]$ForceSearch; Then = $Then }
+        }
+        return
+    }
+    $previous = $script:lastDeviceSerial
+    if ($script:deviceCombo.SelectedItem) {
+        $previous = [string]$script:deviceCombo.SelectedItem.Serial
+        $script:lastDeviceIdentity = [string]$script:deviceCombo.SelectedItem.Identity
+    }
+    $arguments = @{
+        Action = $Action
+        ListOnly = [bool]$ListOnly
+        ForceSearch = [bool]$ForceSearch
+        ScanLan = ([bool]$ScanLan -and -not $ListOnly)
+        Previous = $previous
+        Identity = $script:lastDeviceIdentity
+        SavedAddress = $script:addressBox.Text.Trim()
+        Declined = [string[]]@($script:declinedLanEndpoints.Keys)
+    }
+    foreach ($key in $Extra.Keys) { $arguments[$key] = $Extra[$key] }
+    [void](Start-BackgroundJob 'devices' $script:deviceJobBody $arguments `
+        { param($result, $state) Complete-DeviceRefresh $result $state } `
+        { param($message, $state) Add-Log (Get-Text $state.ErrorKey @($message)) } `
+        @{ Then = $Then; ErrorKey = $ErrorKey })
+}
 
+function Complete-DeviceRefresh($result, $state) {
+    $outcome = @($result | Where-Object { $_ -and $_.PSObject.Properties['Listed'] }) | Select-Object -Last 1
+    if (-not $outcome) { return }
+    if ($outcome.Action -eq 'pair' -and $outcome.Paired) {
+        $script:pairCodeBox.Clear()
+        $script:addressBox.Clear()
+    }
+    if ($outcome.Action -eq 'usbwifi' -and $outcome.Address) {
+        $script:addressBox.Text = $outcome.Address
+        $script:lastDeviceSerial = $outcome.Address
+    }
+    if (-not $outcome.Listed) { return }
+    Update-DeviceList @($outcome.Devices)
+    Save-Settings
+    $candidates = [string[]]@($outcome.LanCandidates)
+    if ($candidates.Count -gt 0) { Confirm-LanCandidates $candidates }
+    if ($state.Then) { & $state.Then }
+}
+
+# GUI thread: show discovered devices, keeping the same physical phone selected.
+function Update-DeviceList([object[]]$devices) {
+    $devices = @($devices | Where-Object { $null -ne $_ })
+    $previous = $script:lastDeviceSerial
+    if ($script:deviceCombo.SelectedItem) {
+        $previous = [string]$script:deviceCombo.SelectedItem.Serial
+        $script:lastDeviceIdentity = [string]$script:deviceCombo.SelectedItem.Identity
+    }
+    $items = @()
+    # A phone can have USB, mDNS and IP connections at the same time.
+    foreach ($group in @($devices | Group-Object Identity)) {
+        $device = Select-PreferredAdbDevice $group.Group $previous
+        $serial = $device.Serial
+        $details = $device.Details
+        $model = Get-Text 'androidDevice'
+        if ($details -match '\bmodel:(\S+)') {
+            $model = $Matches[1].Replace('_', ' ')
+        }
+        $transport = if ($device.IsUsb) { Get-Text 'usb' } else { Get-Text 'wifi' }
+        $items += [pscustomobject]@{
+            Serial = $serial
+            Identity = $device.Identity
+            Label = "$model  [$transport]  $serial"
+        }
+    }
+
+    $script:deviceCombo.Items.Clear()
+    foreach ($item in $items) {
+        [void]$script:deviceCombo.Items.Add($item)
+    }
+    if ($items.Count -gt 0) {
+        $index = -1
+        if ($previous) {
+            for ($i = 0; $i -lt $items.Count; $i++) {
+                if ($items[$i].Serial -eq $previous -or
+                    ($script:lastDeviceIdentity -and $items[$i].Identity -eq $script:lastDeviceIdentity)) { $index = $i; break }
+            }
+        }
+        if ($index -lt 0 -and -not $previous) { $index = 0 }
+        $script:deviceCombo.SelectedIndex = $index
+        if ($index -ge 0) {
+            $script:lastDeviceSerial = [string]$items[$index].Serial
+            $script:lastDeviceIdentity = [string]$items[$index].Identity
+        }
+    }
+    Add-Log (Get-Text 'foundDevices' @($items.Count))
+}
+
+# LAN scan results may be unrelated devices (TV boxes, other phones); never
+# adb-connect to them without explicit consent.
+function Confirm-LanCandidates([string[]]$endpoints) {
+    $answer = [System.Windows.Forms.MessageBox]::Show(
+        (Get-Text 'lanConfirmPrompt' @($endpoints.Count, ($endpoints -join "`r`n"))),
+        (Get-Text 'lanConfirmTitle'),
+        [System.Windows.Forms.MessageBoxButtons]::YesNo,
+        [System.Windows.Forms.MessageBoxIcon]::Question)
+    if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) {
+        Refresh-Devices -ListOnly -Action 'connect' -Extra @{ Endpoints = $endpoints } -ErrorKey 'connectFailed'
+    } else {
+        foreach ($endpoint in $endpoints) { $script:declinedLanEndpoints[$endpoint] = $true }
+        Add-Log (Get-Text 'lanDeclined')
+    }
+}
 
 
 function Connect-WirelessAddress {
-    try {
-        $address = $script:addressBox.Text.Trim()
-        if (-not (Test-WirelessEndpoint $address)) {
-            throw (Get-Text 'addressExample')
-        }
-        $result = Invoke-DiscoveryAdb @('connect', $address)
-        Add-Log ($result -join ' ')
-        Start-Sleep -Milliseconds 500
-        Refresh-Devices -ListOnly
-        Save-Settings
-    } catch {
-        Add-Log (Get-Text 'connectFailed' @($_.Exception.Message))
+    $address = $script:addressBox.Text.Trim()
+    if (-not (Test-WirelessEndpoint $address)) {
+        Add-Log (Get-Text 'connectFailed' @((Get-Text 'addressExample')))
+        return
     }
+    Refresh-Devices -ListOnly -Action 'connect' -Extra @{ Endpoints = @($address) } -ErrorKey 'connectFailed'
 }
 
 function Pair-WirelessAddress {
-    try {
-        $address = $script:addressBox.Text.Trim()
-        $code = $script:pairCodeBox.Text.Trim()
-        if (-not $address -or -not $code) {
-            throw (Get-Text 'pairRequired')
-        }
-        $result = Invoke-Adb '' @('pair', $address, $code) -allowFailure
-        Add-Log ($result -join ' ')
-        if (($result -join ' ') -match 'Successfully paired') {
-            $script:pairCodeBox.Clear()
-            $script:addressBox.Clear()
-        } else { return }
-        Refresh-Devices -ForceSearch
-        Save-Settings
-    } catch {
-        Add-Log (Get-Text 'pairFailed' @($_.Exception.Message))
+    $address = $script:addressBox.Text.Trim()
+    $code = $script:pairCodeBox.Text.Trim()
+    if (-not $address -or -not $code) {
+        Add-Log (Get-Text 'pairFailed' @((Get-Text 'pairRequired')))
+        return
     }
-}
-
-function Get-DeviceWifiIpv4Address([string]$serial) {
-    # Do not take the first `src` from `ip route`: cellular (rmnet*) and VPN
-    # routes can appear before Wi-Fi. Prefer an address assigned directly to a
-    # Wi-Fi interface, then use progressively broader Android fallbacks.
-    $addressLines = Invoke-Adb $serial @('shell', '--', 'ip', '-o', '-4', 'addr', 'show') -allowFailure
-    foreach ($line in $addressLines) {
-        if ($line -match '^\d+:\s+([^\s:@]+)(?:@[^\s:]+)?\s+.*\binet\s+(\d{1,3}(?:\.\d{1,3}){3})/') {
-            $interfaceName = $Matches[1]
-            $ipAddress = $Matches[2]
-            if ($interfaceName -match '^(?:wlan|swlan|wifi)\d+$') {
-                return $ipAddress
-            }
-        }
+    # The pairing port is not a connection port: do not reuse it as the saved
+    # address for discovery.
+    Refresh-Devices -ForceSearch -Action 'pair' -ErrorKey 'pairFailed' -Extra @{
+        PairAddress = $address; PairCode = $code; SavedAddress = ''
     }
-
-    $routeLines = Invoke-Adb $serial @('shell', '--', 'ip', '-4', 'route') -allowFailure
-    foreach ($line in $routeLines) {
-        if ($line -match '\bdev\s+(?:wlan|swlan|wifi)\d+\b' -and
-            $line -match '\bsrc\s+(\d{1,3}(?:\.\d{1,3}){3})\b') {
-            return $Matches[1]
-        }
-    }
-
-    $wifiStatus = Invoke-Adb $serial @('shell', '--', 'cmd', 'wifi', 'status') -allowFailure
-    foreach ($line in $wifiStatus) {
-        if ($line -match '\bIP(?: Address)?:\s*/?(\d{1,3}(?:\.\d{1,3}){3})\b') {
-            return $Matches[1]
-        }
-    }
-
-    throw (Get-Text 'ipNotDetected')
 }
 
 function Enable-WirelessFromUsb {
@@ -273,19 +317,21 @@ function Enable-WirelessFromUsb {
         if ($serial -match ':|_adb') {
             throw (Get-Text 'selectUsb')
         }
-        $wifiIp = Get-DeviceWifiIpv4Address $serial
-        $address = "${wifiIp}:5555"
-        Add-Log (Get-Text 'wifiAddressDetected' @($wifiIp))
-        Invoke-Adb $serial @('tcpip', '5555') | Out-Null
-        Start-Sleep -Milliseconds 1500
-        $result = Invoke-Adb '' @('connect', $address)
-        $script:addressBox.Text = $address
-        Add-Log ($result -join ' ')
-        $script:lastDeviceSerial = $address
-        Refresh-Devices -ListOnly
-        Save-Settings
+        Refresh-Devices -ListOnly -Action 'usbwifi' -Extra @{ UsbSerial = $serial } -ErrorKey 'usbWifiFailed'
     } catch {
         Add-Log (Get-Text 'usbWifiFailed' @($_.Exception.Message))
+    }
+}
+
+function Invoke-AutoStart {
+    $auto = $script:autoStart
+    $script:autoStart = $null
+    if (-not $auto -or $auto.Mode -notin @('mirror', 'desktop', 'app')) { return }
+    $script:modeCombo.SelectedIndex = [Array]::IndexOf(@('mirror', 'desktop', 'app'), $auto.Mode)
+    if ($script:deviceCombo.SelectedItem -and ($auto.HadPreferred -or $script:deviceCombo.Items.Count -eq 1)) {
+        Start-ShareSession
+    } else {
+        Add-Log (Get-Text 'autoStartOneDevice')
     }
 }
 
@@ -333,25 +379,19 @@ function Load-Settings {
         if ('appScreenOff' -in $propertyNames) { $script:appScreenOffCheck.Checked = $settings.appScreenOff -eq $true }
         if ('appSpacePlayback' -in $propertyNames) { $script:spacePlaybackCheck.Checked = $settings.appSpacePlayback -eq $true }
         if ('resolution' -in $propertyNames) { Set-ComboSelection $script:resolutionCombo ([string]$settings.resolution) }
+        if ('videoCodec' -in $propertyNames -and $settings.videoCodec -in @('h265', 'h264')) {
+            $script:videoCodecCombo.SelectedIndex = [Array]::IndexOf(@('h265', 'h264'), [string]$settings.videoCodec)
+        }
         if ('fps' -in $propertyNames) { Set-ComboSelection $script:fpsCombo ([string]$settings.fps) }
         if ('bitrate' -in $propertyNames) { Set-ComboSelection $script:bitrateCombo ([string]$settings.bitrate) }
         if ('audio' -in $propertyNames) { $script:audioCheck.Checked = [bool]$settings.audio }
+        if ('audioCodec' -in $propertyNames -and $settings.audioCodec -in @('opus', 'aac')) {
+            $script:audioCodecCombo.SelectedIndex = [Array]::IndexOf(@('opus', 'aac'), [string]$settings.audioCodec)
+        }
+        if ('uhidKeyboard' -in $propertyNames) { $script:uhidKeyboardCheck.Checked = [bool]$settings.uhidKeyboard }
         if ('screenOff' -in $propertyNames) { $script:screenOffCheck.Checked = [bool]$settings.screenOff }
-        if ('playbackPreset' -in $propertyNames -and $settings.playbackPreset -in @('control', 'movie', 'custom')) {
-            $script:presetCombo.SelectedIndex = [Array]::IndexOf(@('control', 'movie', 'custom'), [string]$settings.playbackPreset)
-        }
-        if ('videoBuffer' -in $propertyNames) { $script:bufferInput.Value = [Math]::Max(0, [Math]::Min(1000, [int]$settings.videoBuffer)) }
-        if ('topmost' -in $propertyNames) { $script:topmostCheck.Checked = [bool]$settings.topmost }
-        if ('mini' -in $propertyNames) { $script:miniCheck.Checked = [bool]$settings.mini }
-        if ('rememberWindow' -in $propertyNames) { $script:rememberWindowCheck.Checked = [bool]$settings.rememberWindow }
-        if ('hotkeyProfile' -in $propertyNames -and $settings.hotkeyProfile -in @('CtrlAlt', 'CtrlShift', 'Off')) {
-            $script:hotkeyCombo.SelectedIndex = [Array]::IndexOf(@('CtrlAlt', 'CtrlShift', 'Off'), [string]$settings.hotkeyProfile)
-        }
-        if ('windowLayouts' -in $propertyNames -and $settings.windowLayouts) {
-            foreach ($item in $settings.windowLayouts.PSObject.Properties) {
-                if ($item.Name -match '^(mirror|desktop|app)\.(normal|mini)$') { $script:windowLayouts[$item.Name] = $item.Value }
-            }
-        }
+        if ('enableDiagnostics' -in $propertyNames) { $script:diagnosticsCheck.Checked = $settings.enableDiagnostics -eq $true }
+        $script:audioCodecCombo.Enabled = $script:audioCheck.Checked
     } catch {
         Add-Log (Get-Text 'settingsLoadFailed' @($_.Exception.Message))
     }
@@ -374,17 +414,14 @@ function Save-Settings {
             appScreenOff = [bool]$script:appScreenOffCheck.Checked
             appSpacePlayback = [bool]$script:spacePlaybackCheck.Checked
             resolution = [string]$script:resolutionCombo.SelectedItem
+            videoCodec = @('h265', 'h264')[$script:videoCodecCombo.SelectedIndex]
             fps = [string]$script:fpsCombo.SelectedItem
             bitrate = [string]$script:bitrateCombo.SelectedItem
             audio = [bool]$script:audioCheck.Checked
+            audioCodec = @('opus', 'aac')[$script:audioCodecCombo.SelectedIndex]
+            uhidKeyboard = [bool]$script:uhidKeyboardCheck.Checked
             screenOff = [bool]$script:screenOffCheck.Checked
-            playbackPreset = @('control', 'movie', 'custom')[$script:presetCombo.SelectedIndex]
-            videoBuffer = [int]$script:bufferInput.Value
-            topmost = [bool]$script:topmostCheck.Checked
-            mini = [bool]$script:miniCheck.Checked
-            rememberWindow = [bool]$script:rememberWindowCheck.Checked
-            hotkeyProfile = @('CtrlAlt', 'CtrlShift', 'Off')[$script:hotkeyCombo.SelectedIndex]
-            windowLayouts = $script:windowLayouts
+            enableDiagnostics = [bool]$script:diagnosticsCheck.Checked
         }
         $settingsDirectory = Split-Path $script:settingsPath -Parent
         New-Item -ItemType Directory -Path $settingsDirectory -Force | Out-Null
@@ -446,329 +483,285 @@ function Check-ForUpdate {
     }
 }
 
-function New-Label([string]$text, [int]$x, [int]$y, [int]$width = 150) {
+function New-FlowLabel([string]$text, [switch]$muted) {
     $label = New-Object System.Windows.Forms.Label
     $label.Text = $text
-    $label.Location = New-Object Drawing.Point($x, $y)
-    $label.Size = New-Object Drawing.Size($width, 24)
+    $label.AutoSize = $true
+    $label.Anchor = 'Left'
+    $label.Margin = New-Object System.Windows.Forms.Padding(8, 6, 4, 4)
+    if ($muted) { $label.ForeColor = [Drawing.Color]::DimGray }
     return $label
+}
+
+function New-FlowButton([string]$text, [scriptblock]$onClick, [int]$minWidth = 84, [int]$height = 30) {
+    $button = New-Object System.Windows.Forms.Button
+    $button.Text = $text
+    $button.AutoSize = $true
+    $button.AutoSizeMode = 'GrowAndShrink'
+    $button.MinimumSize = New-Object Drawing.Size($minWidth, $height)
+    $button.Padding = New-Object System.Windows.Forms.Padding(10, 2, 10, 2)
+    $button.Margin = New-Object System.Windows.Forms.Padding(4, 3, 6, 3)
+    $button.Anchor = 'Left'
+    if ($onClick) { $button.Add_Click($onClick) }
+    return $button
+}
+
+function New-FlowCheckBox([string]$text, [bool]$checked = $false) {
+    $check = New-Object System.Windows.Forms.CheckBox
+    $check.Text = $text
+    $check.AutoSize = $true
+    $check.Checked = $checked
+    $check.Anchor = 'Left'
+    $check.Margin = New-Object System.Windows.Forms.Padding(10, 6, 6, 4)
+    return $check
+}
+
+function New-FlowCombo([int]$width, [string[]]$items = @(), [int]$selectedIndex = 0) {
+    $combo = New-Object System.Windows.Forms.ComboBox
+    $combo.Width = $width
+    $combo.DropDownStyle = 'DropDownList'
+    $combo.Anchor = 'Left'
+    $combo.Margin = New-Object System.Windows.Forms.Padding(2, 4, 8, 4)
+    foreach ($item in $items) { [void]$combo.Items.Add($item) }
+    if ($combo.Items.Count -gt 0 -and $selectedIndex -ge 0) { $combo.SelectedIndex = $selectedIndex }
+    return $combo
+}
+
+function New-FlowRow {
+    $row = New-Object System.Windows.Forms.FlowLayoutPanel
+    $row.Size = New-Object Drawing.Size(0, 0)
+    $row.FlowDirection = 'LeftToRight'
+    $row.WrapContents = $false
+    $row.AutoSize = $true
+    $row.AutoSizeMode = 'GrowAndShrink'
+    $row.Dock = 'Top'
+    $row.Margin = New-Object System.Windows.Forms.Padding(0, 1, 0, 1)
+    return $row
+}
+
+function New-GroupContainer([string]$title) {
+    $group = New-Object System.Windows.Forms.GroupBox
+    $group.Size = New-Object Drawing.Size(0, 0)
+    $group.Text = $title
+    $group.Dock = 'Top'
+    $group.AutoSize = $true
+    $group.AutoSizeMode = 'GrowAndShrink'
+    $group.Padding = New-Object System.Windows.Forms.Padding(10, 4, 10, 8)
+    $group.Margin = New-Object System.Windows.Forms.Padding(0, 4, 0, 4)
+    $layout = New-Object System.Windows.Forms.TableLayoutPanel
+    $layout.Size = New-Object Drawing.Size(0, 0)
+    $layout.Dock = 'Top'
+    $layout.AutoSize = $true
+    $layout.AutoSizeMode = 'GrowAndShrink'
+    $layout.ColumnCount = 1
+    [void]$layout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    $group.Controls.Add($layout)
+    return [pscustomobject]@{ Group = $group; Layout = $layout }
 }
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "$(Get-Text 'appTitle') v$($script:currentVersion)"
 $form.StartPosition = 'CenterScreen'
-$form.Size = New-Object Drawing.Size(760, 850)
-$form.MinimumSize = New-Object Drawing.Size(760, 810)
+$form.Size = New-Object Drawing.Size(880, 660)
+$form.MinimumSize = New-Object Drawing.Size(780, 540)
 $form.Font = New-Object Drawing.Font('Segoe UI', 9)
 
-$form.Controls.Add((New-Label (Get-Text 'device') 24 24 100))
+$rootLayout = New-Object System.Windows.Forms.TableLayoutPanel
+$rootLayout.Dock = 'Fill'
+$rootLayout.Padding = New-Object System.Windows.Forms.Padding(14, 12, 14, 12)
+$rootLayout.ColumnCount = 1
+$rootLayout.RowCount = 5
+[void]$rootLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+$form.Controls.Add($rootLayout)
+
+# Row 0: Device selector bar
+$deviceBar = New-Object System.Windows.Forms.TableLayoutPanel
+$deviceBar.Size = New-Object Drawing.Size(0, 0)
+$deviceBar.Dock = 'Top'
+$deviceBar.AutoSize = $true
+$deviceBar.AutoSizeMode = 'GrowAndShrink'
+$deviceBar.ColumnCount = 3
+$deviceBar.RowCount = 1
+$deviceBar.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 4)
+[void]$deviceBar.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$deviceBar.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$deviceBar.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$deviceBar.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+$deviceLabel = New-FlowLabel (Get-Text 'device')
+$deviceLabel.Margin = New-Object System.Windows.Forms.Padding(0, 7, 8, 4)
+$deviceBar.Controls.Add($deviceLabel, 0, 0)
 $script:deviceCombo = New-Object System.Windows.Forms.ComboBox
-$script:deviceCombo.Location = New-Object Drawing.Point(130, 20)
-$script:deviceCombo.Size = New-Object Drawing.Size(485, 28)
+$script:deviceCombo.Dock = 'Fill'
 $script:deviceCombo.DropDownStyle = 'DropDownList'
 $script:deviceCombo.DisplayMember = 'Label'
-$form.Controls.Add($script:deviceCombo)
+$script:deviceCombo.Margin = New-Object System.Windows.Forms.Padding(0, 4, 8, 4)
+$deviceBar.Controls.Add($script:deviceCombo, 1, 0)
+$script:refreshButton = New-FlowButton (Get-Text 'refresh') { Refresh-Devices -ForceSearch -ScanLan } 96 30
+$script:refreshButton.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 2)
+$deviceBar.Controls.Add($script:refreshButton, 2, 0)
+$rootLayout.Controls.Add($deviceBar, 0, 0)
 
-$refreshButton = New-Object System.Windows.Forms.Button
-$refreshButton.Text = Get-Text 'refresh'
-$refreshButton.Location = New-Object Drawing.Point(625, 19)
-$refreshButton.Size = New-Object Drawing.Size(95, 30)
-$refreshButton.Add_Click({ Refresh-Devices -ForceSearch; Save-Settings })
-$form.Controls.Add($refreshButton)
-
-$wirelessGroup = New-Object System.Windows.Forms.GroupBox
-$wirelessGroup.Text = Get-Text 'wirelessAdb'
-$wirelessGroup.Location = New-Object Drawing.Point(20, 65)
-$wirelessGroup.Size = New-Object Drawing.Size(700, 125)
-$form.Controls.Add($wirelessGroup)
-
-$wirelessGroup.Controls.Add((New-Label (Get-Text 'ipPort') 16 30 80))
+# Row 1: Wireless ADB group
+$wirelessBox = New-GroupContainer (Get-Text 'wirelessAdb')
+$wirelessRow1 = New-FlowRow
+$wirelessRow1.Controls.Add((New-FlowLabel (Get-Text 'ipPort')))
 $script:addressBox = New-Object System.Windows.Forms.TextBox
-$script:addressBox.Location = New-Object Drawing.Point(95, 27)
-$script:addressBox.Size = New-Object Drawing.Size(210, 26)
-$wirelessGroup.Controls.Add($script:addressBox)
-
-$wirelessGroup.Controls.Add((New-Label (Get-Text 'pairCode') 315 30 70))
+$script:addressBox.Width = 220
+$script:addressBox.Anchor = 'Left'
+$script:addressBox.Margin = New-Object System.Windows.Forms.Padding(2, 5, 8, 4)
+$wirelessRow1.Controls.Add($script:addressBox)
+$wirelessRow1.Controls.Add((New-FlowLabel (Get-Text 'pairCode')))
 $script:pairCodeBox = New-Object System.Windows.Forms.TextBox
-$script:pairCodeBox.Location = New-Object Drawing.Point(385, 27)
-$script:pairCodeBox.Size = New-Object Drawing.Size(95, 26)
-$wirelessGroup.Controls.Add($script:pairCodeBox)
+$script:pairCodeBox.Width = 105
+$script:pairCodeBox.Anchor = 'Left'
+$script:pairCodeBox.Margin = New-Object System.Windows.Forms.Padding(2, 5, 8, 4)
+$wirelessRow1.Controls.Add($script:pairCodeBox)
+$pairButton = New-FlowButton (Get-Text 'pair') { Pair-WirelessAddress } 76 28
+$connectButton = New-FlowButton (Get-Text 'connect') { Connect-WirelessAddress } 76 28
+$wirelessRow1.Controls.Add($pairButton)
+$wirelessRow1.Controls.Add($connectButton)
+[void]$wirelessBox.Layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+$wirelessBox.Layout.Controls.Add($wirelessRow1, 0, 0)
 
-$pairButton = New-Object System.Windows.Forms.Button
-$pairButton.Text = Get-Text 'pair'
-$pairButton.Location = New-Object Drawing.Point(490, 25)
-$pairButton.Size = New-Object Drawing.Size(75, 30)
-$pairButton.Add_Click({ Pair-WirelessAddress })
-$wirelessGroup.Controls.Add($pairButton)
+$wirelessRow2 = New-FlowRow
+$usbWifiButton = New-FlowButton (Get-Text 'enableWifiUsb') { Enable-WirelessFromUsb } 180 30
+$qrPairButton = New-FlowButton (Get-Text 'qrPairButton') { Show-WirelessQrPairDialog } 108 30
+$hintLabel = New-FlowLabel (Get-Text 'wirelessHint') -muted
+$wirelessRow2.Controls.Add($usbWifiButton)
+$wirelessRow2.Controls.Add($qrPairButton)
+$wirelessRow2.Controls.Add($hintLabel)
+[void]$wirelessBox.Layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+$wirelessBox.Layout.Controls.Add($wirelessRow2, 0, 1)
+$rootLayout.Controls.Add($wirelessBox.Group, 0, 1)
 
-$connectButton = New-Object System.Windows.Forms.Button
-$connectButton.Text = Get-Text 'connect'
-$connectButton.Location = New-Object Drawing.Point(575, 25)
-$connectButton.Size = New-Object Drawing.Size(85, 30)
-$connectButton.Add_Click({ Connect-WirelessAddress })
-$wirelessGroup.Controls.Add($connectButton)
+# Row 2: Sharing settings group
+$shareBox = New-GroupContainer (Get-Text 'sharing')
 
-$usbWifiButton = New-Object System.Windows.Forms.Button
-$usbWifiButton.Text = Get-Text 'enableWifiUsb'
-$usbWifiButton.Location = New-Object Drawing.Point(95, 70)
-$usbWifiButton.Size = New-Object Drawing.Size(285, 32)
-$usbWifiButton.Add_Click({ Enable-WirelessFromUsb })
-$wirelessGroup.Controls.Add($usbWifiButton)
+$shareRow1 = New-FlowRow
+$shareRow1.Controls.Add((New-FlowLabel (Get-Text 'mode')))
+$script:modeCombo = New-FlowCombo 195 @((Get-Text 'phoneMirror'), (Get-Text 'desktopMode'), (Get-Text 'independentAppMode')) 0
+$shareRow1.Controls.Add($script:modeCombo)
+$shareRow1.Controls.Add((New-FlowLabel (Get-Text 'quality')))
+$script:resolutionCombo = New-FlowCombo 82 @('720p', '1080p', '1440p') 1
+$shareRow1.Controls.Add($script:resolutionCombo)
+$shareRow1.Controls.Add((New-FlowLabel (Get-Text 'videoCodec')))
+$script:videoCodecCombo = New-FlowCombo 82 @('H.265', 'H.264') 0
+$shareRow1.Controls.Add($script:videoCodecCombo)
+$shareRow1.Controls.Add((New-FlowLabel (Get-Text 'fps')))
+$script:fpsCombo = New-FlowCombo 68 @('30', '60') 1
+$shareRow1.Controls.Add($script:fpsCombo)
+[void]$shareBox.Layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+$shareBox.Layout.Controls.Add($shareRow1, 0, 0)
 
-$hintLabel = New-Label (Get-Text 'wirelessHint') 390 70 285
-$hintLabel.ForeColor = [Drawing.Color]::DimGray
-$wirelessGroup.Controls.Add($hintLabel)
-
-$shareGroup = New-Object System.Windows.Forms.GroupBox
-$shareGroup.Text = Get-Text 'sharing'
-$shareGroup.Location = New-Object Drawing.Point(20, 205)
-$shareGroup.Size = New-Object Drawing.Size(700, 190)
-$form.Controls.Add($shareGroup)
-
-$shareGroup.Controls.Add((New-Label (Get-Text 'mode') 16 32 90))
-$script:modeCombo = New-Object System.Windows.Forms.ComboBox
-$script:modeCombo.Location = New-Object Drawing.Point(105, 28)
-$script:modeCombo.Size = New-Object Drawing.Size(235, 28)
-$script:modeCombo.DropDownStyle = 'DropDownList'
-[void]$script:modeCombo.Items.Add((Get-Text 'phoneMirror'))
-[void]$script:modeCombo.Items.Add((Get-Text 'desktopMode'))
-[void]$script:modeCombo.Items.Add((Get-Text 'independentAppMode'))
-$script:modeCombo.SelectedIndex = 0
-$shareGroup.Controls.Add($script:modeCombo)
-
-$shareGroup.Controls.Add((New-Label (Get-Text 'quality') 365 32 75))
-$script:resolutionCombo = New-Object System.Windows.Forms.ComboBox
-$script:resolutionCombo.Location = New-Object Drawing.Point(440, 28)
-$script:resolutionCombo.Size = New-Object Drawing.Size(100, 28)
-$script:resolutionCombo.DropDownStyle = 'DropDownList'
-[void]$script:resolutionCombo.Items.Add('1080p')
-[void]$script:resolutionCombo.Items.Add('1440p')
-$script:resolutionCombo.SelectedIndex = 0
-$shareGroup.Controls.Add($script:resolutionCombo)
-
-$shareGroup.Controls.Add((New-Label (Get-Text 'fps') 16 75 55))
-$script:fpsCombo = New-Object System.Windows.Forms.ComboBox
-$script:fpsCombo.Location = New-Object Drawing.Point(105, 71)
-$script:fpsCombo.Size = New-Object Drawing.Size(80, 28)
-$script:fpsCombo.DropDownStyle = 'DropDownList'
-[void]$script:fpsCombo.Items.Add('30')
-[void]$script:fpsCombo.Items.Add('60')
-$script:fpsCombo.SelectedIndex = 1
-$shareGroup.Controls.Add($script:fpsCombo)
-
-$shareGroup.Controls.Add((New-Label (Get-Text 'bitrate') 210 75 70))
-$script:bitrateCombo = New-Object System.Windows.Forms.ComboBox
-$script:bitrateCombo.Location = New-Object Drawing.Point(280, 71)
-$script:bitrateCombo.Size = New-Object Drawing.Size(85, 28)
-$script:bitrateCombo.DropDownStyle = 'DropDownList'
-foreach ($item in @('8M', '16M', '24M')) { [void]$script:bitrateCombo.Items.Add($item) }
-$script:bitrateCombo.SelectedIndex = 1
-$shareGroup.Controls.Add($script:bitrateCombo)
-
-$script:audioCheck = New-Object System.Windows.Forms.CheckBox
-$script:audioCheck.Text = Get-Text 'forwardAudio'
-$script:audioCheck.Location = New-Object Drawing.Point(400, 72)
-$script:audioCheck.Size = New-Object Drawing.Size(125, 25)
-$script:audioCheck.Checked = $true
-$shareGroup.Controls.Add($script:audioCheck)
-
-$script:screenOffCheck = New-Object System.Windows.Forms.CheckBox
-$script:screenOffCheck.Text = Get-Text 'turnScreenOff'
-$script:screenOffCheck.Location = New-Object Drawing.Point(105, 110)
-$script:screenOffCheck.Size = New-Object Drawing.Size(250, 25)
-$shareGroup.Controls.Add($script:screenOffCheck)
-
-$startButton = New-Object System.Windows.Forms.Button
-$startButton.Text = Get-Text 'startSharing'
-$startButton.Location = New-Object Drawing.Point(105, 145)
-$startButton.Size = New-Object Drawing.Size(160, 34)
-$startButton.Add_Click({ Start-ShareSession })
-$shareGroup.Controls.Add($startButton)
-
-$stopButton = New-Object System.Windows.Forms.Button
-$stopButton.Text = Get-Text 'stopSelectedMode'
-$stopButton.Location = New-Object Drawing.Point(280, 145)
-$stopButton.Size = New-Object Drawing.Size(170, 34)
-$stopButton.Add_Click({
-    Stop-ShareSession (Get-SelectedShareMode)
+$shareRow2 = New-FlowRow
+$shareRow2.Controls.Add((New-FlowLabel (Get-Text 'bitrate')))
+$script:bitrateCombo = New-FlowCombo 76 @('4M', '8M', '16M', '24M') 2
+$shareRow2.Controls.Add($script:bitrateCombo)
+$script:audioCheck = New-FlowCheckBox (Get-Text 'forwardAudio') $true
+$script:audioCheck.Add_CheckedChanged({
+    $script:audioCodecCombo.Enabled = $script:audioCheck.Checked
 })
-$shareGroup.Controls.Add($stopButton)
+$shareRow2.Controls.Add($script:audioCheck)
+$script:audioCodecCombo = New-FlowCombo 78 @('Opus', 'AAC') 0
+$shareRow2.Controls.Add($script:audioCodecCombo)
+$script:uhidKeyboardCheck = New-FlowCheckBox (Get-Text 'uhidKeyboard') $true
+$shareRow2.Controls.Add($script:uhidKeyboardCheck)
+$script:appScreenOffCheck = New-FlowCheckBox (Get-Text 'appScreenOff') $true
+$shareRow2.Controls.Add($script:appScreenOffCheck)
+[void]$shareBox.Layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+$shareBox.Layout.Controls.Add($shareRow2, 0, 1)
 
-$diagnosticsButton = New-Object System.Windows.Forms.Button
-$diagnosticsButton.Text = Get-Text 'inputDiagnostics'
-$diagnosticsButton.Location = New-Object Drawing.Point(470, 145)
-$diagnosticsButton.Size = New-Object Drawing.Size(190, 34)
-$diagnosticsButton.Add_Click({ Save-InputDiagnostics })
-$shareGroup.Controls.Add($diagnosticsButton)
-
-$script:desktopNote = New-Label (Get-Text 'desktopNote') 365 104 300
-$script:desktopNote.ForeColor = [Drawing.Color]::DimGray
-$shareGroup.Controls.Add($script:desktopNote)
-
-$appLabel = New-Label (Get-Text 'appPickerLabel') 16 112 85
-$script:appCombo = New-Object System.Windows.Forms.ComboBox
-$script:appCombo.Location = New-Object Drawing.Point(105, 107)
-$script:appCombo.Size = New-Object Drawing.Size(287, 28)
+$shareRow3 = New-FlowRow
+$script:screenOffCheck = New-FlowCheckBox (Get-Text 'turnScreenOff') $false
+$script:desktopNote = New-FlowLabel (Get-Text 'desktopNote') -muted
+$appLabel = New-FlowLabel (Get-Text 'appPickerLabel')
+$script:appCombo = New-FlowCombo 220 @() -1
 $script:appCombo.DropDownWidth = 450
-$script:appCombo.DropDownStyle = 'DropDownList'
 $script:appCombo.DisplayMember = 'Label'
 [void]$script:appCombo.Items.Add([pscustomobject]@{ Package='com.phoenix.read'; Label=(Get-Text 'appHongguo') })
 [void]$script:appCombo.Items.Add([pscustomobject]@{ Package='com.android.settings'; Label=(Get-Text 'appAndroidSettings') })
 $script:appCombo.SelectedIndex = 0
-
-$script:appListButton = New-Object System.Windows.Forms.Button
-$script:appListButton.Text = Get-Text 'appListButton'
-$script:appListButton.Location = New-Object Drawing.Point(402, 104)
-$script:appListButton.Size = New-Object Drawing.Size(135, 30)
-$script:appListButton.Add_Click({ Start-IndependentAppList })
-
-$script:appOrientationCombo = New-Object System.Windows.Forms.ComboBox
-$script:appOrientationCombo.Location = New-Object Drawing.Point(550, 107)
-$script:appOrientationCombo.Size = New-Object Drawing.Size(110, 28)
-$script:appOrientationCombo.DropDownStyle = 'DropDownList'
-[void]$script:appOrientationCombo.Items.Add((Get-Text 'appPortrait'))
-[void]$script:appOrientationCombo.Items.Add((Get-Text 'appLandscape'))
-$script:appOrientationCombo.SelectedIndex = 0
-
-$script:appScreenOffCheck = New-Object System.Windows.Forms.CheckBox
-$script:appScreenOffCheck.Text = Get-Text 'appScreenOff'
-$script:appScreenOffCheck.Location = New-Object Drawing.Point(527, 72)
-$script:appScreenOffCheck.Size = New-Object Drawing.Size(165, 25)
-$script:appScreenOffCheck.Checked = $true
-
-$script:spacePlaybackCheck = New-Object System.Windows.Forms.CheckBox
-$script:spacePlaybackCheck.Text = Get-Text 'appSpacePlayback'
-$script:spacePlaybackCheck.Location = New-Object Drawing.Point(552, 28)
-$script:spacePlaybackCheck.Size = New-Object Drawing.Size(140, 26)
-$script:spacePlaybackCheck.Checked = $true
+$script:appListButton = New-FlowButton (Get-Text 'appListButton') { Start-IndependentAppList } 110 28
+$script:appOrientationCombo = New-FlowCombo 78 @((Get-Text 'appPortrait'), (Get-Text 'appLandscape')) 0
+$script:spacePlaybackCheck = New-FlowCheckBox (Get-Text 'appSpacePlayback') $true
 $script:spacePlaybackCheck.Add_CheckedChanged({
     if (-not $script:loadingSettings) { Update-HongguoShortcuts; Save-Settings }
 })
-
 $script:appControls = @($appLabel, $script:appCombo, $script:appListButton, $script:appOrientationCombo, $script:appScreenOffCheck, $script:spacePlaybackCheck)
-foreach ($control in $script:appControls) { $shareGroup.Controls.Add($control) }
+$shareRow3.Controls.Add($script:screenOffCheck)
+$shareRow3.Controls.Add($script:desktopNote)
+foreach ($control in @($appLabel, $script:appCombo, $script:appListButton, $script:appOrientationCombo, $script:spacePlaybackCheck)) {
+    $shareRow3.Controls.Add($control)
+}
+[void]$shareBox.Layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+$shareBox.Layout.Controls.Add($shareRow3, 0, 2)
 
-$playbackGroup = New-Object System.Windows.Forms.GroupBox
-$playbackGroup.Text = Get-Text 'playbackControls'
-$playbackGroup.Location = New-Object Drawing.Point(20, 405)
-$playbackGroup.Size = New-Object Drawing.Size(700, 175)
-$form.Controls.Add($playbackGroup)
+$shareRow4 = New-FlowRow
+$shareRow4.Margin = New-Object System.Windows.Forms.Padding(4, 6, 0, 2)
+$startButton = New-FlowButton (Get-Text 'startSharing') { Start-ShareSession } 140 34
+$stopButton = New-FlowButton (Get-Text 'stopSelectedMode') { Stop-ShareSession (Get-SelectedShareMode) } 140 34
+$diagnosticsButton = New-FlowButton (Get-Text 'inputDiagnostics') { Save-InputDiagnostics } 150 34
+$shareRow4.Controls.Add($startButton)
+$shareRow4.Controls.Add($stopButton)
+$shareRow4.Controls.Add($diagnosticsButton)
+[void]$shareBox.Layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+$shareBox.Layout.Controls.Add($shareRow4, 0, 3)
+$rootLayout.Controls.Add($shareBox.Group, 0, 2)
 
-$playbackGroup.Controls.Add((New-Label (Get-Text 'playbackPreset') 16 28 70))
-$script:presetCombo = New-Object System.Windows.Forms.ComboBox
-$script:presetCombo.Location = New-Object Drawing.Point(90, 24)
-$script:presetCombo.Size = New-Object Drawing.Size(160, 28)
-$script:presetCombo.DropDownStyle = 'DropDownList'
-foreach ($key in @('presetControl', 'presetMovie', 'presetCustom')) { [void]$script:presetCombo.Items.Add((Get-Text $key)) }
-$script:presetCombo.SelectedIndex = 0
-$script:presetCombo.Add_SelectedIndexChanged({ Set-PlaybackPreset })
-$playbackGroup.Controls.Add($script:presetCombo)
-
-$playbackGroup.Controls.Add((New-Label (Get-Text 'videoBuffer') 265 28 85))
-$script:bufferInput = New-Object System.Windows.Forms.NumericUpDown
-$script:bufferInput.Location = New-Object Drawing.Point(350, 24)
-$script:bufferInput.Size = New-Object Drawing.Size(65, 28)
-$script:bufferInput.Maximum = 1000
-$script:bufferInput.Increment = 50
-$script:bufferInput.Add_ValueChanged({
-    if (-not $script:loadingSettings -and -not $script:applyingPreset) {
-        $script:presetCombo.SelectedIndex = 2
-        Save-Settings
+# Row 3: Status bar
+$statusBar = New-Object System.Windows.Forms.TableLayoutPanel
+$statusBar.Size = New-Object Drawing.Size(0, 0)
+$statusBar.Dock = 'Top'
+$statusBar.AutoSize = $true
+$statusBar.AutoSizeMode = 'GrowAndShrink'
+$statusBar.ColumnCount = 4
+$statusBar.RowCount = 1
+$statusBar.Margin = New-Object System.Windows.Forms.Padding(0, 4, 0, 4)
+[void]$statusBar.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$statusBar.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$statusBar.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$statusBar.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$statusBar.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+$statusLabel = New-FlowLabel (Get-Text 'status')
+$statusLabel.Margin = New-Object System.Windows.Forms.Padding(2, 7, 10, 4)
+$statusBar.Controls.Add($statusLabel, 0, 0)
+$script:diagnosticsCheck = New-FlowCheckBox (Get-Text 'enableDiagnostics') $false
+$script:diagnosticsCheck.Add_CheckedChanged({
+    if ($script:loadingSettings) { return }
+    if ($script:diagnosticsCheck.Checked) {
+        if ($script:sessions.Count -gt 0) { Add-Log (Get-Text 'diagnosticEnabled') }
+    } else {
+        foreach ($session in @($script:sessions.Values)) { Stop-SessionDiagnostics $session }
+        if ($script:sessions.Count -gt 0) { Add-Log (Get-Text 'diagnosticDisabled') }
     }
+    Save-Settings
 })
-$playbackGroup.Controls.Add($script:bufferInput)
-
-$script:topmostCheck = New-Object System.Windows.Forms.CheckBox
-$script:topmostCheck.Text = Get-Text 'alwaysOnTop'
-$script:topmostCheck.Location = New-Object Drawing.Point(435, 25)
-$script:topmostCheck.Size = New-Object Drawing.Size(90, 26)
-$script:topmostCheck.Add_CheckedChanged({ Set-ShareWindowOptions })
-$playbackGroup.Controls.Add($script:topmostCheck)
-
-$script:rememberWindowCheck = New-Object System.Windows.Forms.CheckBox
-$script:rememberWindowCheck.Text = Get-Text 'rememberWindow'
-$script:rememberWindowCheck.Location = New-Object Drawing.Point(535, 25)
-$script:rememberWindowCheck.Size = New-Object Drawing.Size(155, 26)
-$script:rememberWindowCheck.Checked = $true
-$script:rememberWindowCheck.Add_CheckedChanged({ Save-Settings })
-$playbackGroup.Controls.Add($script:rememberWindowCheck)
-
-$previousButton = New-Object System.Windows.Forms.Button
-$previousButton.Text = Get-Text 'previousEpisode'
-$previousButton.Location = New-Object Drawing.Point(16, 65)
-$previousButton.Size = New-Object Drawing.Size(120, 32)
-$previousButton.Add_Click({ Send-ShareGesture 'previous' })
-$playbackGroup.Controls.Add($previousButton)
-
-$nextButton = New-Object System.Windows.Forms.Button
-$nextButton.Text = Get-Text 'nextEpisode'
-$nextButton.Location = New-Object Drawing.Point(145, 65)
-$nextButton.Size = New-Object Drawing.Size(120, 32)
-$nextButton.Add_Click({ Send-ShareGesture 'next' })
-$playbackGroup.Controls.Add($nextButton)
-
-$leftButton = New-Object System.Windows.Forms.Button
-$leftButton.Text = Get-Text 'swipeLeft'
-$leftButton.Location = New-Object Drawing.Point(274, 65)
-$leftButton.Size = New-Object Drawing.Size(80, 32)
-$leftButton.Add_Click({ Send-ShareGesture 'left' })
-$playbackGroup.Controls.Add($leftButton)
-
-$rightButton = New-Object System.Windows.Forms.Button
-$rightButton.Text = Get-Text 'swipeRight'
-$rightButton.Location = New-Object Drawing.Point(363, 65)
-$rightButton.Size = New-Object Drawing.Size(80, 32)
-$rightButton.Add_Click({ Send-ShareGesture 'right' })
-$playbackGroup.Controls.Add($rightButton)
-
-$script:miniCheck = New-Object System.Windows.Forms.CheckBox
-$script:miniCheck.Text = Get-Text 'miniWindow'
-$script:miniCheck.Location = New-Object Drawing.Point(456, 69)
-$script:miniCheck.Size = New-Object Drawing.Size(100, 26)
-$script:miniCheck.Add_CheckedChanged({ Set-ShareWindowOptions })
-$playbackGroup.Controls.Add($script:miniCheck)
-
-$logDirectoryButton = New-Object System.Windows.Forms.Button
-$logDirectoryButton.Text = Get-Text 'openRunLogs'
-$logDirectoryButton.Location = New-Object Drawing.Point(565, 65)
-$logDirectoryButton.Size = New-Object Drawing.Size(120, 32)
-$logDirectoryButton.Add_Click({
+$statusBar.Controls.Add($script:diagnosticsCheck, 1, 0)
+$logDirectoryButton = New-FlowButton (Get-Text 'openRunLogs') {
     $directory = Join-Path $script:root 'data\logs'
     [void](New-Item -ItemType Directory -Path $directory -Force)
     Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $directory + '"')
-})
-$playbackGroup.Controls.Add($logDirectoryButton)
+} 110 30
+$updateButton = New-FlowButton (Get-Text 'checkUpdate') { Check-ForUpdate } 100 30
+$updateButton.Margin = New-Object System.Windows.Forms.Padding(4, 3, 0, 3)
+$statusBar.Controls.Add($logDirectoryButton, 2, 0)
+$statusBar.Controls.Add($updateButton, 3, 0)
+$rootLayout.Controls.Add($statusBar, 0, 3)
 
-$playbackGroup.Controls.Add((New-Label (Get-Text 'gestureHotkeys') 16 112 80))
-$script:hotkeyCombo = New-Object System.Windows.Forms.ComboBox
-$script:hotkeyCombo.Location = New-Object Drawing.Point(100, 108)
-$script:hotkeyCombo.Size = New-Object Drawing.Size(205, 28)
-$script:hotkeyCombo.DropDownStyle = 'DropDownList'
-foreach ($value in @('Ctrl+Alt', 'Ctrl+Shift', (Get-Text 'hotkeysOff'))) { [void]$script:hotkeyCombo.Items.Add($value) }
-$script:hotkeyCombo.SelectedIndex = 0
-$script:hotkeyCombo.Add_SelectedIndexChanged({ if (-not $script:loadingSettings) { Update-ShareHotkeys; Save-Settings } })
-$playbackGroup.Controls.Add($script:hotkeyCombo)
-$playbackGroup.Controls.Add((New-Label (Get-Text 'gestureHotkeyHint') 320 112 365))
-$gestureHint = New-Label (Get-Text 'gestureHint') 16 145 665
-$gestureHint.ForeColor = [Drawing.Color]::DimGray
-$playbackGroup.Controls.Add($gestureHint)
-
-$form.Controls.Add((New-Label (Get-Text 'status') 24 595 100))
-$updateButton = New-Object System.Windows.Forms.Button
-$updateButton.Text = Get-Text 'checkUpdate'
-$updateButton.Location = New-Object Drawing.Point(610, 587)
-$updateButton.Size = New-Object Drawing.Size(110, 30)
-$updateButton.Add_Click({ Check-ForUpdate })
-$form.Controls.Add($updateButton)
-
+# Row 4: Log box (fills remaining space)
 $script:logBox = New-Object System.Windows.Forms.TextBox
-$script:logBox.Location = New-Object Drawing.Point(20, 625)
-$script:logBox.Size = New-Object Drawing.Size(700, 150)
+$script:logBox.Dock = 'Fill'
 $script:logBox.Multiline = $true
 $script:logBox.ReadOnly = $true
 $script:logBox.ScrollBars = 'Vertical'
-$script:logBox.Anchor = 'Top,Bottom,Left,Right'
-$form.Controls.Add($script:logBox)
+$rootLayout.Controls.Add($script:logBox, 0, 4)
+
+$script:busyControls = @($script:refreshButton, $pairButton, $connectButton, $usbWifiButton, $qrPairButton, $startButton)
 
 Load-Settings
 $script:loadingSettings = $false
@@ -780,73 +773,83 @@ $script:hotkeys.Add_PlayerKeyPressed({
     elseif ($action -and $script:sessions.ContainsKey('app')) { Send-ShareGesture $action $script:sessions.app }
 })
 Update-IndependentAppControls
-$script:modeCombo.Add_SelectedIndexChanged({ Update-IndependentAppControls; Sync-ControlSessionOptions })
+$script:modeCombo.Add_SelectedIndexChanged({ Update-IndependentAppControls })
 
 $pollTimer = New-Object System.Windows.Forms.Timer
 $pollTimer.Interval = 200
 $pollTimer.Add_Tick({
-    Complete-IndependentAppList
-    Complete-HongguoPlayback
-    $command = ''
-    while ($script:hotkeys.TryRead([ref]$command)) { Send-ShareGesture $command }
-    foreach ($mode in @($script:sessions.Keys)) {
-        $session = $script:sessions[$mode]
-        Update-ShareProcessLog $session
-        if ($session.Process.HasExited) {
-            Add-Log (Get-Text 'scrcpyExited' @($mode, $session.Process.ExitCode))
-            Stop-ShareSession $mode $false
-            continue
-        }
-        Complete-SessionDiagnostics $session
-        Start-SessionDiagnostics $session
-        Update-ShareGesture $session
-        if (((Get-Date) - $session.LastWindowSample).TotalSeconds -ge 1) {
-            Save-SessionWindow $session
-            $session.LastWindowSample = Get-Date
-        }
-        if ($session.CompanionActive -and $session.Listener.Pending()) {
-            $client = $session.Listener.AcceptTcpClient()
-            try {
-                $client.ReceiveTimeout = 2500
-                $stream = $client.GetStream()
-                $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::ASCII)
-                $command = $reader.ReadLine()
-                if ($command -eq 'STOP') {
-                    $writer = New-Object IO.StreamWriter($stream, [Text.Encoding]::ASCII)
-                    $writer.AutoFlush = $true
-                    $writer.WriteLine('OK')
-                    $writer.Dispose()
-                    Stop-ShareSession $mode
-                } else {
-                    $reader.Dispose()
+    if ($script:inTimerTick) { return }
+    $script:inTimerTick = $true
+    try {
+        Update-BackgroundJob
+        Complete-IndependentAppList
+        Complete-HongguoPlayback
+        $command = ''
+        while ($script:hotkeys.TryRead([ref]$command)) { Send-ShareGesture $command }
+        foreach ($mode in @($script:sessions.Keys)) {
+            $session = $script:sessions[$mode]
+            Update-ShareProcessLog $session
+            if ($session.Process.HasExited) {
+                Add-Log (Get-Text 'scrcpyExited' @($mode, $session.Process.ExitCode))
+                $reconnecting = Start-WirelessReconnect $session
+                Stop-ShareSession $mode $false -cancelReconnect:(-not $reconnecting)
+                continue
+            }
+            if ($script:diagnosticsCheck.Checked) {
+                Complete-SessionDiagnostics $session
+                Start-SessionDiagnostics $session
+            }
+            Update-ShareGesture $session
+            if (((Get-Date) - $session.LastWindowSample).TotalSeconds -ge 1) {
+                Save-SessionWindow $session
+                $session.LastWindowSample = Get-Date
+            }
+            if ($session.CompanionActive -and $session.Listener.Pending()) {
+                $client = $session.Listener.AcceptTcpClient()
+                try {
+                    $client.ReceiveTimeout = 2500
+                    $stream = $client.GetStream()
+                    $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::ASCII)
+                    $command = $reader.ReadLine()
+                    if ($command -eq 'STOP') {
+                        $writer = New-Object IO.StreamWriter($stream, [Text.Encoding]::ASCII)
+                        $writer.AutoFlush = $true
+                        $writer.WriteLine('OK')
+                        $writer.Dispose()
+                        Stop-ShareSession $mode
+                    } else {
+                        $reader.Dispose()
+                    }
+                } catch {
+                    Add-Log (Get-Text 'stopFailed' @($_.Exception.Message))
+                } finally {
+                    $client.Dispose()
                 }
-            } catch {
-                Add-Log (Get-Text 'stopFailed' @($_.Exception.Message))
-            } finally {
-                $client.Dispose()
             }
         }
+        Update-WirelessReconnects
+        try { Update-ShareUsbConnections }
+        catch { Add-Log (Get-Text 'usbPollFailed' @($_.Exception.Message)) }
+    } finally {
+        $script:inTimerTick = $false
     }
-    try { Update-ShareUsbConnections }
-    catch { Add-Log (Get-Text 'usbPollFailed' @($_.Exception.Message)) }
 })
 
 $form.Add_Shown({
     $hadPreferredDevice = [bool]$script:lastDeviceSerial
-    Refresh-Devices
-    $pollTimer.Start()
     if ($AutoStartMode -in @('mirror', 'desktop', 'app')) {
-        $script:modeCombo.SelectedIndex = [Array]::IndexOf(@('mirror', 'desktop', 'app'), $AutoStartMode)
-        if ($script:deviceCombo.SelectedItem -and ($hadPreferredDevice -or $script:deviceCombo.Items.Count -eq 1)) {
-            Start-ShareSession
-        } else {
-            Add-Log (Get-Text 'autoStartOneDevice')
-        }
+        $script:autoStart = @{ Mode = $AutoStartMode; HadPreferred = $hadPreferredDevice }
+        Refresh-Devices -Then { Invoke-AutoStart }
+    } else {
+        Refresh-Devices
     }
+    $pollTimer.Start()
 })
 
 $form.Add_FormClosing({
     $pollTimer.Stop()
+    $script:reconnects.Clear()
+    Stop-BackgroundJob
     if ($script:usbPoll) { $script:usbPoll.Dispose() }
     Stop-IndependentAppList
     Stop-HongguoShortcuts
