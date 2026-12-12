@@ -171,3 +171,39 @@ function Find-LanWirelessCandidates($Devices, [string[]]$Exclude = @()) {
         $known -notcontains $_ -and $Exclude -notcontains $_
     } | Select-Object -First 16)
 }
+
+# Opens persistent tcpip:5555 on a wireless-debugging device (no USB cable
+# needed) so overnight Wi-Fi blips or band steering do not drop ADB access.
+# Returns the list of identities that now have keepalive active.
+function Enable-WirelessKeepalive5555($Devices, [string[]]$AlreadyEnabled = @()) {
+    $enabled = @()
+    foreach ($group in @($Devices | Where-Object { $_ -and -not $_.IsUsb } | Group-Object Identity)) {
+        $identity = [string]$group.Name
+        if (-not $identity -or $AlreadyEnabled -contains $identity) { continue }
+        if (@($group.Group | Where-Object { $_.Serial -match ':5555$' }).Count -gt 0) {
+            $enabled += $identity
+            continue
+        }
+        $target = $group.Group | Select-Object -First 1
+        try {
+            $wifiIp = ''
+            if ($target.Serial -match '^(\d{1,3}(?:\.\d{1,3}){3}):\d+$') {
+                $wifiIp = $Matches[1]
+            } else {
+                $wifiIp = Get-DeviceWifiIpv4Address $target.Serial
+            }
+            if (-not $wifiIp) { continue }
+            $endpoint = "${wifiIp}:5555"
+            Invoke-Adb $target.Serial @('tcpip', '5555') -allowFailure | Out-Null
+            Start-Sleep -Milliseconds 800
+            $connectOut = Invoke-DiscoveryAdb @('connect', $endpoint) 2500
+            if ($connectOut -match 'connected to|already connected') {
+                Add-Log (Get-Text 'keepaliveEnabled' @($endpoint))
+                $enabled += $identity
+            }
+        } catch {
+            Add-Log (Get-Text 'keepaliveFailed' @($_.Exception.Message))
+        }
+    }
+    return $enabled
+}

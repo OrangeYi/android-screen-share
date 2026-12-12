@@ -66,6 +66,15 @@ $script:playbackAction = ''
 $script:usbPoll = $null
 $script:usbPollAt = [DateTime]::MinValue
 $script:usbDeviceIdentities = @{}
+$script:keepalive5555Check = $null
+$script:keepaliveDone = @{}
+$script:companionCheck = $null
+$script:companionCache = @{}
+$script:statusStripLabel = $null
+$script:batteryPoll = $null
+$script:batteryPollAt = [DateTime]::MinValue
+$script:batterySerial = ''
+$script:batteryInfo = $null
 
 function Get-Text([string]$key, [object[]]$values = @()) {
     $value = [string]$script:T.$key
@@ -124,7 +133,7 @@ $script:deviceJobBody = {
     Invoke-Adb '' @('start-server') -allowFailure | Out-Null
     $result = [pscustomobject]@{
         Action = $A.Action; Listed = $false; Paired = $false; Address = ''
-        Devices = @(); LanCandidates = @()
+        Devices = @(); LanCandidates = @(); KeepaliveIdentities = @()
     }
     switch ($A.Action) {
         'connect' {
@@ -159,6 +168,13 @@ $script:deviceJobBody = {
                 Add-Log (Get-Text 'wirelessNotFound')
                 Add-Log (Get-Text 'lanScanHint')
             }
+        }
+    }
+    if ($A.Keepalive5555 -and $A.CanKeepalive -and $result.Devices.Count -gt 0) {
+        $enabledIds = @(Enable-WirelessKeepalive5555 $result.Devices ([string[]]$A.KeepaliveDone))
+        $result.KeepaliveIdentities = $enabledIds
+        if ($enabledIds.Count -gt 0) {
+            $result.Devices = @(Get-DiscoveryDevices)
         }
     }
     $result.Listed = $true
@@ -196,6 +212,9 @@ function Refresh-Devices(
         Identity = $script:lastDeviceIdentity
         SavedAddress = $script:addressBox.Text.Trim()
         Declined = [string[]]@($script:declinedLanEndpoints.Keys)
+        Keepalive5555 = [bool]($script:keepalive5555Check -and $script:keepalive5555Check.Checked)
+        CanKeepalive = ($script:sessions.Count -eq 0)
+        KeepaliveDone = [string[]]@($script:keepaliveDone.Keys)
     }
     foreach ($key in $Extra.Keys) { $arguments[$key] = $Extra[$key] }
     [void](Start-BackgroundJob 'devices' $script:deviceJobBody $arguments `
@@ -216,7 +235,11 @@ function Complete-DeviceRefresh($result, $state) {
         $script:lastDeviceSerial = $outcome.Address
     }
     if (-not $outcome.Listed) { return }
+    foreach ($id in @($outcome.KeepaliveIdentities)) {
+        if ($id) { $script:keepaliveDone[$id] = $true }
+    }
     Update-DeviceList @($outcome.Devices)
+    Update-BottomStatusBar
     Save-Settings
     $candidates = [string[]]@($outcome.LanCandidates)
     if ($candidates.Count -gt 0) { Confirm-LanCandidates $candidates }
@@ -391,6 +414,8 @@ function Load-Settings {
         if ('uhidKeyboard' -in $propertyNames) { $script:uhidKeyboardCheck.Checked = [bool]$settings.uhidKeyboard }
         if ('screenOff' -in $propertyNames) { $script:screenOffCheck.Checked = [bool]$settings.screenOff }
         if ('enableDiagnostics' -in $propertyNames) { $script:diagnosticsCheck.Checked = $settings.enableDiagnostics -eq $true }
+        if ('wirelessKeepalive5555' -in $propertyNames) { $script:keepalive5555Check.Checked = [bool]$settings.wirelessKeepalive5555 }
+        if ('enableCompanion' -in $propertyNames) { $script:companionCheck.Checked = [bool]$settings.enableCompanion }
         $script:audioCodecCombo.Enabled = $script:audioCheck.Checked
     } catch {
         Add-Log (Get-Text 'settingsLoadFailed' @($_.Exception.Message))
@@ -422,11 +447,11 @@ function Save-Settings {
             uhidKeyboard = [bool]$script:uhidKeyboardCheck.Checked
             screenOff = [bool]$script:screenOffCheck.Checked
             enableDiagnostics = [bool]$script:diagnosticsCheck.Checked
+            wirelessKeepalive5555 = [bool]$script:keepalive5555Check.Checked
+            enableCompanion = [bool]$script:companionCheck.Checked
         }
-        $settingsDirectory = Split-Path $script:settingsPath -Parent
-        New-Item -ItemType Directory -Path $settingsDirectory -Force | Out-Null
         $json = $settings | ConvertTo-Json -Depth 6
-        [IO.File]::WriteAllText($script:settingsPath, $json, [Text.UTF8Encoding]::new($false))
+        Write-TextAtomic $script:settingsPath $json
     } catch {
         Add-Log (Get-Text 'settingsSaveFailed' @($_.Exception.Message))
     }
@@ -562,7 +587,7 @@ function New-GroupContainer([string]$title) {
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "$(Get-Text 'appTitle') v$($script:currentVersion)"
 $form.StartPosition = 'CenterScreen'
-$form.Size = New-Object Drawing.Size(880, 660)
+$form.Size = New-Object Drawing.Size(880, 690)
 $form.MinimumSize = New-Object Drawing.Size(780, 540)
 $form.Font = New-Object Drawing.Font('Segoe UI', 9)
 
@@ -631,12 +656,22 @@ $wirelessBox.Layout.Controls.Add($wirelessRow1, 0, 0)
 $wirelessRow2 = New-FlowRow
 $usbWifiButton = New-FlowButton (Get-Text 'enableWifiUsb') { Enable-WirelessFromUsb } 180 30
 $qrPairButton = New-FlowButton (Get-Text 'qrPairButton') { Show-WirelessQrPairDialog } 108 30
-$hintLabel = New-FlowLabel (Get-Text 'wirelessHint') -muted
+$script:keepalive5555Check = New-FlowCheckBox (Get-Text 'wirelessKeepalive5555') $true
+$script:keepalive5555Check.Add_CheckedChanged({
+    if (-not $script:loadingSettings) { Save-Settings }
+})
 $wirelessRow2.Controls.Add($usbWifiButton)
 $wirelessRow2.Controls.Add($qrPairButton)
-$wirelessRow2.Controls.Add($hintLabel)
+$wirelessRow2.Controls.Add($script:keepalive5555Check)
 [void]$wirelessBox.Layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
 $wirelessBox.Layout.Controls.Add($wirelessRow2, 0, 1)
+
+$wirelessRow3 = New-FlowRow
+$hintLabel = New-FlowLabel (Get-Text 'wirelessHint') -muted
+$hintLabel.Margin = New-Object System.Windows.Forms.Padding(4, 2, 4, 2)
+$wirelessRow3.Controls.Add($hintLabel)
+[void]$wirelessBox.Layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+$wirelessBox.Layout.Controls.Add($wirelessRow3, 0, 2)
 $rootLayout.Controls.Add($wirelessBox.Group, 0, 1)
 
 # Row 2: Sharing settings group
@@ -730,6 +765,7 @@ $statusBar.Margin = New-Object System.Windows.Forms.Padding(0, 4, 0, 4)
 $statusLabel = New-FlowLabel (Get-Text 'status')
 $statusLabel.Margin = New-Object System.Windows.Forms.Padding(2, 7, 10, 4)
 $statusBar.Controls.Add($statusLabel, 0, 0)
+$statusOptionsRow = New-FlowRow
 $script:diagnosticsCheck = New-FlowCheckBox (Get-Text 'enableDiagnostics') $false
 $script:diagnosticsCheck.Add_CheckedChanged({
     if ($script:loadingSettings) { return }
@@ -741,7 +777,13 @@ $script:diagnosticsCheck.Add_CheckedChanged({
     }
     Save-Settings
 })
-$statusBar.Controls.Add($script:diagnosticsCheck, 1, 0)
+$script:companionCheck = New-FlowCheckBox (Get-Text 'enableCompanion') $true
+$script:companionCheck.Add_CheckedChanged({
+    if (-not $script:loadingSettings) { Save-Settings }
+})
+$statusOptionsRow.Controls.Add($script:diagnosticsCheck)
+$statusOptionsRow.Controls.Add($script:companionCheck)
+$statusBar.Controls.Add($statusOptionsRow, 1, 0)
 $logDirectoryButton = New-FlowButton (Get-Text 'openRunLogs') {
     $directory = Join-Path $script:root 'data\logs'
     [void](New-Item -ItemType Directory -Path $directory -Force)
@@ -761,6 +803,101 @@ $script:logBox.ReadOnly = $true
 $script:logBox.ScrollBars = 'Vertical'
 $rootLayout.Controls.Add($script:logBox, 0, 4)
 
+$statusStrip = New-Object System.Windows.Forms.StatusStrip
+$statusStrip.SizingGrip = $false
+$statusStrip.Dock = 'Bottom'
+$script:statusStripLabel = New-Object System.Windows.Forms.ToolStripStatusLabel
+$script:statusStripLabel.Spring = $true
+$script:statusStripLabel.TextAlign = 'MiddleLeft'
+$script:statusStripLabel.Text = Get-Text 'statusIdle'
+[void]$statusStrip.Items.Add($script:statusStripLabel)
+$form.Controls.Add($statusStrip)
+# Ensure Fill docks above Bottom StatusStrip rather than overlapping behind it.
+$rootLayout.BringToFront()
+
+function Stop-BatteryPoll {
+    if ($script:batteryPoll) {
+        $script:batteryPoll.Dispose()
+        $script:batteryPoll = $null
+    }
+}
+
+function Update-BatteryPoll {
+    $serial = ''
+    foreach ($session in @($script:sessions.Values)) {
+        if (-not $session.Process.HasExited) { $serial = [string]$session.Serial; break }
+    }
+    if (-not $serial -and $script:deviceCombo.SelectedItem) {
+        $serial = [string]$script:deviceCombo.SelectedItem.Serial
+    }
+    if (-not $serial) {
+        Stop-BatteryPoll
+        $script:batterySerial = ''
+        $script:batteryInfo = $null
+        return
+    }
+    if ($serial -cne $script:batterySerial) {
+        Stop-BatteryPoll
+        $script:batterySerial = $serial
+        $script:batteryInfo = $null
+        $script:batteryPollAt = [DateTime]::MinValue
+    }
+    if ($script:batteryPoll) {
+        $poll = $script:batteryPoll
+        if (-not $poll.OutputComplete -or -not $poll.Process.HasExited) {
+            if (((Get-Date) - $script:batteryPollAt).TotalSeconds -ge 3) { Stop-BatteryPoll }
+            return
+        }
+        $lines = @()
+        $line = ''
+        $exitCode = $poll.Process.ExitCode
+        while ($poll.TryReadLine([ref]$line)) { $lines += $line }
+        Stop-BatteryPoll
+        if ($exitCode -eq 0) {
+            $parsed = ConvertFrom-BatteryDump ($lines -join "`n")
+            if ($parsed) { $script:batteryInfo = $parsed }
+        }
+        return
+    }
+    if (((Get-Date) - $script:batteryPollAt).TotalSeconds -lt 30) { return }
+    $script:batteryPollAt = Get-Date
+    try {
+        $script:batteryPoll = [AndroidScreenShare.CapturedProcess]::new(
+            $script:adbPath, [string[]]@('-s', $serial, 'shell', 'dumpsys', 'battery'), $script:scrcpyDir)
+    } catch { Stop-BatteryPoll }
+}
+
+function Update-BottomStatusBar {
+    if (-not $script:statusStripLabel) { return }
+    $parts = @()
+    $activeSessions = @($script:sessions.Values | Where-Object { -not $_.Process.HasExited })
+    if ($activeSessions.Count -gt 0) {
+        $sessionTexts = foreach ($session in $activeSessions) {
+            $modeText = switch ($session.Mode) {
+                'desktop' { Get-Text 'desktopMode' }
+                'app' { Get-Text 'independentAppMode' }
+                default { Get-Text 'phoneMirror' }
+            }
+            $transport = if ($session.IsUsb) { Get-Text 'usb' } else { Get-Text 'wifi' }
+            $fpsText = if ($null -ne $session.ActualFps -and ((Get-Date) - $session.LastFpsAt).TotalSeconds -le 10) {
+                "$($session.ActualFps) fps"
+            } else { '-- fps' }
+            Get-Text 'statusSharing' @($modeText, $transport, $fpsText)
+        }
+        $parts += ($sessionTexts -join ' | ')
+    } elseif ($script:deviceCombo.SelectedItem) {
+        $parts += Get-Text 'statusReady' @($script:deviceCombo.SelectedItem.Label)
+    } else {
+        $parts += Get-Text 'statusIdle'
+    }
+    if ($script:batteryInfo) {
+        $batteryKey = if ($script:batteryInfo.Charging) { 'statusBatteryCharging' } else { 'statusBattery' }
+        $parts += Get-Text $batteryKey @($script:batteryInfo.Level)
+    }
+    $text = $parts -join '  ·  '
+    if ($script:statusStripLabel.Text -cne $text) { $script:statusStripLabel.Text = $text }
+}
+
 $script:busyControls = @($script:refreshButton, $pairButton, $connectButton, $usbWifiButton, $qrPairButton, $startButton)
 
 Load-Settings
@@ -774,6 +911,10 @@ $script:hotkeys.Add_PlayerKeyPressed({
 })
 Update-IndependentAppControls
 $script:modeCombo.Add_SelectedIndexChanged({ Update-IndependentAppControls })
+$script:deviceCombo.Add_SelectedIndexChanged({
+    $script:batteryPollAt = [DateTime]::MinValue
+    Update-BottomStatusBar
+})
 
 $pollTimer = New-Object System.Windows.Forms.Timer
 $pollTimer.Interval = 200
@@ -830,6 +971,8 @@ $pollTimer.Add_Tick({
         Update-WirelessReconnects
         try { Update-ShareUsbConnections }
         catch { Add-Log (Get-Text 'usbPollFailed' @($_.Exception.Message)) }
+        Update-BatteryPoll
+        Update-BottomStatusBar
     } finally {
         $script:inTimerTick = $false
     }
@@ -850,6 +993,7 @@ $form.Add_FormClosing({
     $pollTimer.Stop()
     $script:reconnects.Clear()
     Stop-BackgroundJob
+    Stop-BatteryPoll
     if ($script:usbPoll) { $script:usbPoll.Dispose() }
     Stop-IndependentAppList
     Stop-HongguoShortcuts

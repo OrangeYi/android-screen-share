@@ -11,6 +11,10 @@ $toolsDir = Join-Path $root 'tools'
 $scrcpyDir = Join-Path $toolsDir 'scrcpy'
 $launcher = Join-Path $root 'Start-AndroidScreenShare.vbs'
 $wscriptPath = Join-Path $env:SystemRoot 'System32\wscript.exe'
+$scrcpyVersion = 'v4.1'
+$scrcpyZipName = 'scrcpy-win64-v4.1.zip'
+$scrcpyDownloadUrl = "https://github.com/Genymobile/scrcpy/releases/download/$scrcpyVersion/$scrcpyZipName"
+$scrcpyExpectedSha256 = '5b12172b3264b2889f4583ee64752ce832e29bc8b1089dca81093459697165db'
 $requiredScrcpyFiles = @(
     'scrcpy.exe',
     'scrcpy-server',
@@ -61,33 +65,33 @@ function Update-DesktopShortcut([switch]$CreateIfMissing) {
 try {
     if (-not (Test-ScrcpyInstall)) {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        $release = Invoke-RestMethod -UseBasicParsing `
-            'https://api.github.com/repos/Genymobile/scrcpy/releases/latest'
-        $asset = $release.assets | Where-Object {
-            $_.name -match '^scrcpy-win64-.*\.zip$'
-        } | Select-Object -First 1
-        if (-not $asset) {
-            throw ([string]$text.latestNotFound)
-        }
-
         $tempRoot = Join-Path ([IO.Path]::GetTempPath()) `
             ('android-screen-share-' + [Guid]::NewGuid().ToString('N'))
-        $zipPath = Join-Path $tempRoot 'scrcpy.zip'
+        $zipPath = Join-Path $tempRoot $scrcpyZipName
         $extractPath = Join-Path $tempRoot 'extract'
-        New-Item -ItemType Directory -Path $extractPath -Force | Out-Null
-        Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $zipPath
-        Expand-Archive -LiteralPath $zipPath -DestinationPath $extractPath -Force
+        try {
+            New-Item -ItemType Directory -Path $extractPath -Force | Out-Null
+            Invoke-WebRequest -UseBasicParsing -Uri $scrcpyDownloadUrl -OutFile $zipPath
+            $actualHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
+            if ($actualHash -ine $scrcpyExpectedSha256) {
+                throw ([string]$text.scrcpyHashMismatch)
+            }
+            Expand-Archive -LiteralPath $zipPath -DestinationPath $extractPath -Force
 
-        $sourceDir = Get-ChildItem -LiteralPath $extractPath -Directory | Select-Object -First 1
-        if (-not $sourceDir) {
-            throw ([string]$text.archiveLayout)
+            $sourceDir = Get-ChildItem -LiteralPath $extractPath -Directory | Select-Object -First 1
+            if (-not $sourceDir) {
+                throw ([string]$text.archiveLayout)
+            }
+            New-Item -ItemType Directory -Path $toolsDir -Force | Out-Null
+            if (Test-Path -LiteralPath $scrcpyDir) {
+                Remove-Item -LiteralPath $scrcpyDir -Recurse -Force
+            }
+            Move-Item -LiteralPath $sourceDir.FullName -Destination $scrcpyDir
+        } finally {
+            if ($tempRoot -and (Test-Path -LiteralPath $tempRoot)) {
+                Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
         }
-        New-Item -ItemType Directory -Path $toolsDir -Force | Out-Null
-        if (Test-Path -LiteralPath $scrcpyDir) {
-            Remove-Item -LiteralPath $scrcpyDir -Recurse -Force
-        }
-        Move-Item -LiteralPath $sourceDir.FullName -Destination $scrcpyDir
-        Remove-Item -LiteralPath $tempRoot -Recurse -Force
     }
 
     if (-not (Test-ScrcpyInstall)) {

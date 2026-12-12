@@ -63,3 +63,35 @@ function Get-DeviceWifiIpv4Address([string]$serial) {
 
     throw (Get-Text 'ipNotDetected')
 }
+
+# Atomically writes UTF-8 (no BOM) text via a temp file in the same directory
+# so a crash mid-write never corrupts settings.json.
+function Write-TextAtomic([string]$path, [string]$content) {
+    $directory = Split-Path $path -Parent
+    if ($directory) { New-Item -ItemType Directory -Path $directory -Force | Out-Null }
+    $tempPath = "$path.tmp.$PID.$([Guid]::NewGuid().ToString('N'))"
+    try {
+        [IO.File]::WriteAllText($tempPath, $content, [Text.UTF8Encoding]::new($false))
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            [IO.File]::Replace($tempPath, $path, [NullString]::Value)
+        } else {
+            [IO.File]::Move($tempPath, $path)
+        }
+    } finally {
+        if (Test-Path -LiteralPath $tempPath -PathType Leaf) {
+            Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function ConvertFrom-BatteryDump([string]$text) {
+    if (-not $text) { return $null }
+    $level = $null
+    $charging = $false
+    foreach ($line in ($text -split '\r?\n')) {
+        if ($line -match '^\s*level:\s*(\d+)\b') { $level = [int]$Matches[1] }
+        elseif ($line -match '^\s*status:\s*(\d+)\b') { $charging = ([int]$Matches[1] -eq 2) }
+    }
+    if ($null -eq $level) { return $null }
+    return [pscustomobject]@{ Level = $level; Charging = $charging }
+}

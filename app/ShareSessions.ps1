@@ -157,9 +157,20 @@ $script:startPrepareJobBody = {
         if (-not ($installed -match '^package:')) { throw (Get-Text 'appNotInstalled' @($A.AppPackage)) }
     }
     $companionVersion = -1
-    try { $companionVersion = Get-CompanionVersion $device.Serial }
-    catch { Add-Log (Get-Text 'companionUnavailable' @($_.Exception.Message)) }
-    [pscustomobject]@{ Serial = [string]$device.Serial; IsUsb = [bool]$device.IsUsb; CompanionVersion = [int]$companionVersion }
+    if ($A.EnableCompanion) {
+        if ($A.CompanionCached) {
+            $companionVersion = [int]$script:companionVersionCode
+        } else {
+            try { $companionVersion = Get-CompanionVersion $device.Serial }
+            catch { Add-Log (Get-Text 'companionUnavailable' @($_.Exception.Message)) }
+        }
+    }
+    [pscustomobject]@{
+        Serial = [string]$device.Serial
+        IsUsb = [bool]$device.IsUsb
+        CompanionVersion = [int]$companionVersion
+        CompanionCached = [bool]($A.EnableCompanion -and $A.CompanionCached)
+    }
 }
 
 # Background job: install the companion if requested, then start scrcpy and
@@ -291,11 +302,19 @@ function Start-ShareSession {
             Component = $component
             CompanionReady = $false
         }
-        $arguments = @{ Identity = $identity; PreferredSerial = $preferredSerial; AppPackage = $appPackage }
+        $enableCompanion = -not $script:companionCheck -or $script:companionCheck.Checked
+        $companionCached = $enableCompanion -and $script:companionCache.ContainsKey($identity)
+        $arguments = @{
+            Identity = $identity
+            PreferredSerial = $preferredSerial
+            AppPackage = $appPackage
+            EnableCompanion = $enableCompanion
+            CompanionCached = $companionCached
+        }
         [void](Start-BackgroundJob 'startPrepare' $script:startPrepareJobBody $arguments `
             { param($result, $state) Complete-StartPrepare $result $state } `
             { param($message, $state) Show-StartFailure $message } `
-            @{ Launch = $launch })
+            @{ Launch = $launch; EnableCompanion = $enableCompanion })
     } catch {
         Show-StartFailure $_.Exception.Message
     }
@@ -304,7 +323,9 @@ function Start-ShareSession {
 function Complete-StartPrepare($result, $state) {
     $device = @($result | Where-Object { $_ -and $_.PSObject.Properties['CompanionVersion'] }) | Select-Object -Last 1
     if (-not $device) { Show-StartFailure (Get-Text 'shareDeviceOffline'); return }
-    $companionAction = Resolve-CompanionAction $device.CompanionVersion
+    $companionAction = if (-not $state.EnableCompanion) { 'skip' }
+        elseif ($device.CompanionCached) { 'reuse' }
+        else { Resolve-CompanionAction $device.CompanionVersion }
     Open-ShareSession $state.Launch $device.Serial $device.IsUsb $companionAction @{ Kind = 'start' }
 }
 
@@ -420,6 +441,10 @@ function Register-ShareSession([psobject]$session) {
         throw (Get-Text 'startupExit')
     }
     $script:sessions[$mode] = $session
+    if ($session.Launch.Identity) {
+        if ($session.CompanionActive) { $script:companionCache[$session.Launch.Identity] = $true }
+        elseif ($session.Launch.CompanionReady) { $script:companionCache.Remove($session.Launch.Identity) }
+    }
     Update-ShareProcessLog $session
     Update-ShareHotkeys
     Add-Log (Get-Text 'playbackStarted' @($session.Launch.VideoBuffer, $session.Launch.Mini))

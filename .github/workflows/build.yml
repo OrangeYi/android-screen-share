@@ -1,12 +1,22 @@
-name: Build companion APK
+name: Build and test
 
 on:
   push:
     paths:
+      - "app/**"
+      - "locales/**"
+      - "tests/**"
+      - "Setup.ps1"
+      - "Update.ps1"
       - "companion/**"
       - ".github/workflows/build.yml"
   pull_request:
     paths:
+      - "app/**"
+      - "locales/**"
+      - "tests/**"
+      - "Setup.ps1"
+      - "Update.ps1"
       - "companion/**"
       - ".github/workflows/build.yml"
   workflow_dispatch:
@@ -15,6 +25,46 @@ permissions:
   contents: read
 
 jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Verify PowerShell syntax and locale keys
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $locale = [IO.File]::ReadAllText('locales\zh-CN.json', [Text.Encoding]::UTF8) | ConvertFrom-Json
+          $localeKeys = @($locale.PSObject.Properties.Name)
+          foreach ($file in (Get-ChildItem app\*.ps1, tests\*.ps1, Setup.ps1, Update.ps1)) {
+              $tokens = $null; $errors = $null
+              [void][Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
+              if ($errors.Count) {
+                  throw "Syntax error in $($file.Name): $($errors -join '; ')"
+              }
+              if ($file.Directory.Name -eq 'app') {
+                  $content = [IO.File]::ReadAllText($file.FullName, [Text.Encoding]::UTF8)
+                  foreach ($match in [regex]::Matches($content, "Get-Text\s+'([^']+)'")) {
+                      $key = $match.Groups[1].Value
+                      if ($key -notin $localeKeys) {
+                          throw "Missing locale key '$key' in $($file.Name)"
+                      }
+                  }
+              }
+          }
+
+      - name: Run PowerShell tests
+        shell: powershell
+        run: |
+          $failed = 0
+          foreach ($test in (Get-ChildItem tests\*.ps1 | Sort-Object Name)) {
+              Write-Host "== $($test.Name)"
+              & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $test.FullName
+              if ($LASTEXITCODE -ne 0) { $failed++ }
+          }
+          if ($failed -gt 0) { exit 1 }
+
   build:
     runs-on: ubuntu-latest
     steps:
